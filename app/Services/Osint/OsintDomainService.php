@@ -1,0 +1,650 @@
+<?php
+
+namespace App\Services\Osint;
+
+use App\Models\OsintIntegration;
+use App\Support\WebhookUrl;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Symfony\Component\Process\Process;
+
+/**
+ * Passive domain enrichment for a phishing investigation: WHOIS, DNS, TLS cert and
+ * subdomains (crt.sh + certspotter CT, subfinder, and VirusTotal passive DNS for
+ * wildcard-fronted hosts CT can't see). All local tools run through
+ * Process with ARRAY args (no shell) on already-validated input; upstream calls go through
+ * the Http client so tests can fake them. Read-only — it never touches the target.
+ */
+class OsintDomainService
+{
+    /** @var callable(array,int):string runs a command, returns stdout ('' on failure) */
+    private $runner;
+
+    /** True only with the default (production) runner — the concurrent subfinder process
+     *  runs live tools, which tests (custom fake runner) must not spawn. */
+    private bool $liveTools;
+
+    public function __construct(?callable $runner = null)
+    {
+        $this->liveTools = $runner === null;
+        $this->runner = $runner ?? function (array $cmd, int $timeout): string {
+            $p = new Process($cmd);
+            $p->setTimeout($timeout);
+            // Keep partial output on timeout: whois hands back the registrar + creation date
+            // early, then the registrar referral hangs — killing it must not discard the data.
+            try {
+                $p->run();
+            } catch (\Throwable $e) {
+                // fall through to whatever was captured before the kill
+            }
+
+            return $p->getOutput();
+        };
+    }
+
+    /** @return array structured enrichment for the host + its base domain */
+    /**
+     * @param  bool  $deep  false skips subdomain enumeration (subfinder, VirusTotal,
+     *                      the enum sidecar): the quick pass used for the other
+     *                      domains found in an email, where the question is what
+     *                      the domain is, not how big it is.
+     */
+    public function enrich(string $rawInput, bool $deep = true): array
+    {
+        $host = OsintValidator::domain($rawInput);
+        $base = OsintValidator::baseDomain($rawInput);
+
+        // One instance may look up several domains; nothing carries over between them.
+        $this->subSources = [];
+        $this->ctCerts = null;
+        $this->firstArchived = null;
+        $this->archiveAnswered = false;
+        $this->deep = $deep;
+
+        $vtKey = $deep ? OsintIntegration::keyFor('virustotal') : null;
+        $whois = $this->whois($base);
+        $dns = $this->dns($host);
+        // DMARC is published at _dmarc.<domain>, never on the domain's own TXT. Looking
+        // for it there reported "No DMARC record" for every domain that had one.
+        $dns['dmarc'] = $this->dmarc($host, $base);
+        $subdomains = $this->subdomains($base, $vtKey);
+        $tls = $this->tls($host, $dns['a']);
+        $www = $dns['a'] === [] ? $this->dns('www.'.$host) : ['a' => [], 'aaaa' => []];
+        $mail = $this->mail($host, $dns);
+        $web = $this->web($dns, $www, $tls);
+        $risk = $this->score($whois, $dns, $subdomains, $mail, $web);
+        $profile = $this->profile($whois, $mail, $web);
+        $sub_sources = $this->subSources;
+
+        // The host IP to enrich (ipdata). A wildcard-only domain — e.g. a phishing
+        // platform — has NO apex A record (only *.domain resolves), so dns.a is empty.
+        // Fall back to a discovered subdomain (or www) so the Hosting panel still shows
+        // where the domain is actually served instead of a misleading "add a key" prompt.
+        $hosting_ip = $dns['a'][0] ?? null;
+        if (! $hosting_ip) {
+            // Prefer www (resolves via the wildcard), then any discovered subdomain that
+            // ISN'T the apex itself (CT sources list the base domain among "subdomains").
+            $hosting_ip = $www['a'][0] ?? null;
+            $probes = array_values(array_filter(
+                array_column($subdomains, 'name'),
+                fn ($n) => $n !== $host && $n !== $base && $n !== 'www.'.$host
+            ));
+            // Bounded: every probe is five DNS queries, and a kit can have hundreds of names.
+            foreach (array_slice($probes, 0, 5) as $probe) {
+                if ($hosting_ip) {
+                    break;
+                }
+                $hosting_ip = $this->lookup($probe, 'A')[0] ?? null;
+            }
+        }
+
+        return compact('host', 'base', 'whois', 'dns', 'mail', 'web', 'tls', 'subdomains', 'sub_sources', 'risk', 'profile', 'hosting_ip');
+    }
+
+    private bool $deep = true;
+
+    /** Per-source status for subdomain enum, so the UI can say "crt.sh unavailable" honestly. */
+    private array $subSources = [];
+
+    private function whois(string $base): array
+    {
+        $out = ($this->runner)(['whois', $base], 10);
+        $get = function (array $keys) use ($out): ?string {
+            foreach (explode("\n", $out) as $line) {
+                foreach ($keys as $k) {
+                    if (stripos($line, $k) === 0 || preg_match('/^\s*'.preg_quote($k, '/').'\s*:/i', $line)) {
+                        $v = trim(substr($line, strpos($line, ':') + 1));
+                        if ($v !== '') {
+                            return $v;
+                        }
+                    }
+                }
+            }
+
+            return null;
+        };
+        $created = $get(['Creation Date', 'created', 'Registered On', 'Registration Time']);
+
+        $registrantOrg = $get(['Registrant Organization', 'Registrant Organisation']);
+        $registrantName = $get(['Registrant Name']);
+
+        return [
+            'registrar' => $get(['Registrar:', 'Registrar', 'Sponsoring Registrar']),
+            'created' => $created,
+            'created_days' => $this->daysSince($created),
+            'updated' => $get(['Updated Date', 'Last Updated On', 'last-modified']),
+            'expires' => $get(['Registry Expiry Date', 'Registrar Registration Expiration Date', 'Expiry Date', 'Expiration Date', 'paid-till']),
+            'registrant_org' => $registrantOrg,
+            'registrant_name' => $registrantName,
+            'registrant_country' => $get(['Registrant Country']),
+            // The owner is hidden behind a privacy or proxy service. Common and legal,
+            // but it means the registration says nothing about who is behind the domain.
+            'privacy' => preg_match('/privacy|proxy|redacted|whoisguard|protect|withheld|not disclosed|data protected|gdpr masked/i', $registrantOrg.' '.$registrantName) === 1,
+            'status' => array_map(fn (string $v) => explode(' ', $v)[0], $this->allValues($out, ['Domain Status'])),
+            'dnssec' => $get(['DNSSEC']),
+            'abuse_email' => $get(['Registrar Abuse Contact Email']),
+            'nameservers' => $this->allValues($out, ['Name Server', 'nserver']),
+        ];
+    }
+
+    private function dns(string $host): array
+    {
+        // Resolve via a PUBLIC resolver (@1.1.1.1), not the container's default. On a
+        // secured network the local resolver often sinkholes/RPZ-blocks the very domains
+        // OSINT investigates (e.g. a known phishing domain), returning empty A records +
+        // internal NS — which then breaks host-IP enrichment. Public DNS returns the real
+        // records regardless of the local security filter.
+        return [
+            'a' => $this->lookup($host, 'A'),
+            'aaaa' => $this->lookup($host, 'AAAA'),
+            'mx' => $this->lookup($host, 'MX'),
+            'ns' => $this->lookup($host, 'NS'),
+            'txt' => $this->lookup($host, 'TXT'),
+        ];
+    }
+
+    /**
+     * One record type for one name. dig reports its own failures on stdout as lines
+     * starting with ";;" ("communications error … timed out"); those are not records,
+     * and passing them on showed a resolver timeout as the domain's MX or TXT.
+     *
+     * @return list<string>
+     */
+    private function lookup(string $name, string $type): array
+    {
+        $lines = array_map('trim', explode("\n", ($this->runner)(['dig', '@1.1.1.1', '+short', $name, $type], 8)));
+
+        return array_values(array_filter($lines, fn (string $l) => $l !== '' && ! str_starts_with($l, ';')));
+    }
+
+    /** The DMARC policy record: the host's own, else the one its base domain publishes. */
+    private function dmarc(string $host, string $base): ?string
+    {
+        foreach (array_unique([$host, $base]) as $name) {
+            foreach ($this->lookup('_dmarc.'.$name, 'TXT') as $txt) {
+                $txt = trim(str_replace('" "', '', $txt), '"');
+                if (stripos($txt, 'v=DMARC1') === 0) {
+                    return $txt;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Who receives mail for a domain, keyed by a fragment of the MX host name.
+     * The kind matters more than the brand: a mailbox service means a person reads
+     * the mail; an email API hands each message to software; a forwarder or alias
+     * service hides the real mailbox behind it.
+     */
+    private const MAIL_PROVIDERS = [
+        'inbound-smtp.' => ['Amazon SES', 'api'],
+        'mailgun.org' => ['Mailgun', 'api'],
+        'sendgrid.net' => ['SendGrid', 'api'],
+        'postmarkapp.com' => ['Postmark', 'api'],
+        'mandrillapp.com' => ['Mandrill', 'api'],
+        'resend.com' => ['Resend', 'api'],
+        'google.com' => ['Google Workspace', 'mailbox'],
+        'googlemail.com' => ['Google Workspace', 'mailbox'],
+        'outlook.com' => ['Microsoft 365', 'mailbox'],
+        'protonmail.ch' => ['Proton Mail', 'mailbox'],
+        'zoho.' => ['Zoho Mail', 'mailbox'],
+        'icloud.com' => ['iCloud Mail', 'mailbox'],
+        'yahoodns.net' => ['Yahoo Mail', 'mailbox'],
+        'messagingengine.com' => ['Fastmail', 'mailbox'],
+        'secureserver.net' => ['GoDaddy', 'mailbox'],
+        'yandex.' => ['Yandex Mail', 'mailbox'],
+        'mail.ru' => ['Mail.ru', 'mailbox'],
+        'titan.email' => ['Titan', 'mailbox'],
+        'pphosted.com' => ['Proofpoint', 'gateway'],
+        'mimecast.com' => ['Mimecast', 'gateway'],
+        'barracudanetworks.com' => ['Barracuda', 'gateway'],
+        'mx.cloudflare.net' => ['Cloudflare Email Routing', 'forwarding'],
+        'improvmx.com' => ['ImprovMX', 'forwarding'],
+        'forwardemail.net' => ['Forward Email', 'forwarding'],
+        'registrar-servers.com' => ['Namecheap forwarding', 'forwarding'],
+        'simplelogin.co' => ['SimpleLogin', 'forwarding'],
+        'anonaddy.me' => ['addy.io', 'forwarding'],
+        'addy.io' => ['addy.io', 'forwarding'],
+    ];
+
+    /** Free public mailbox domains: the domain itself says nothing about the person. */
+    private const FREE_MAIL = [
+        'gmail.com', 'googlemail.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com',
+        'yahoo.com', 'ymail.com', 'aol.com', 'icloud.com', 'me.com', 'mac.com', 'proton.me',
+        'protonmail.com', 'pm.me', 'gmx.com', 'gmx.net', 'mail.com', 'zoho.com', 'yandex.com',
+        'yandex.ru', 'mail.ru', 'tutanota.com', 'tuta.com', 'fastmail.com', 'hey.com', 'comcast.net',
+        'att.net', 'verizon.net', 'sbcglobal.net', 'bellsouth.net', 'cox.net', 'charter.net',
+    ];
+
+    private function mail(string $host, array $dns): array
+    {
+        $mx = array_map(fn (string $r) => rtrim(strtolower((string) preg_replace('/^\d+\s+/', '', $r)), '.'), $dns['mx']);
+        // "0 ." is the null MX: the domain declares that it accepts no mail.
+        $mx = array_values(array_filter($mx, fn (string $h) => $h !== ''));
+
+        $provider = null;
+        $kind = $mx === [] ? 'none' : 'self-hosted';
+        foreach ($mx as $h) {
+            foreach (self::MAIL_PROVIDERS as $needle => [$name, $type]) {
+                if (str_contains($h, $needle)) {
+                    [$provider, $kind] = [$name, $type];
+                    break 2;
+                }
+            }
+        }
+
+        $spf = null;
+        foreach ($dns['txt'] as $txt) {
+            $txt = trim(str_replace('" "', '', $txt), '"');
+            if (stripos($txt, 'v=spf1') === 0) {
+                $spf = $txt;
+            }
+        }
+        $policy = $dns['dmarc'] && preg_match('/\bp\s*=\s*(none|quarantine|reject)/i', $dns['dmarc'], $m) ? strtolower($m[1]) : null;
+
+        return [
+            'mx' => $mx,
+            'provider' => $provider,
+            'kind' => $kind,
+            'spf' => $spf,
+            'dmarc' => $dns['dmarc'],
+            'dmarc_policy' => $policy,
+            'free' => in_array($host, self::FREE_MAIL, true),
+            'disposable' => self::isDisposable($host),
+        ];
+    }
+
+    /** Is the domain on the public disposable-mailbox list (bundled, ~10k domains)? */
+    public static function isDisposable(string $domain): bool
+    {
+        static $list = null;
+        if ($list === null) {
+            $file = resource_path('data/disposable_email_domains.txt');
+            $list = is_file($file) ? array_flip(file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES)) : [];
+        }
+        $parts = explode('.', strtolower($domain));
+        // Check the name and every parent, so a subdomain of a listed service still matches.
+        while (count($parts) >= 2) {
+            if (isset($list[implode('.', $parts)])) {
+                return true;
+            }
+            array_shift($parts);
+        }
+
+        return false;
+    }
+
+    /**
+     * Does the domain have any web presence, now or in the past? Three independent
+     * passive records: an address to serve a site from, certificates ever issued for
+     * it (Certificate Transparency), and Internet Archive captures. A real company
+     * leaves all three; a domain that exists only to send and receive mail leaves none.
+     */
+    private function web(array $dns, array $www, array $tls): array
+    {
+        $hasAddress = $dns['a'] !== [] || $dns['aaaa'] !== [] || $www['a'] !== [] || $www['aaaa'] !== [];
+        $certs = $this->ctCerts;
+        $first = $this->firstArchived;
+        // "No presence" is only claimed when a source actually answered. An outage at
+        // crt.sh or archive.org is "unknown", not "never had a website".
+        $present = $hasAddress || $tls['has_cert'] || ($certs ?? 0) > 0 || $first !== null;
+        $known = $certs !== null && $this->archiveAnswered;
+
+        return [
+            'has_address' => $hasAddress,
+            'ct_certificates' => $certs,
+            'first_archived' => $first,
+            'present' => $present ? true : ($known ? false : null),
+        ];
+    }
+
+    /** Certificates CT has ever logged for the domain; null when no CT source answered. */
+    private ?int $ctCerts = null;
+
+    /** Earliest Internet Archive capture (Y-m-d), and whether the archive answered at all. */
+    private ?string $firstArchived = null;
+
+    private bool $archiveAnswered = false;
+
+    /**
+     * Subdomains from crt.sh + certspotter (CT), VirusTotal passive DNS, and the enum
+     * sidecar (subfinder -all + dnsx). ALL run CONCURRENTLY via one HTTP pool so the block
+     * costs the slowest single source, not their sum — the old sequential chain hit ~50s on
+     * an established domain and blew the UI's 60s abort. Local subfinder is dropped: the enum
+     * sidecar runs subfinder -all (keyed + bounded) far better, and it was the 15-20s hog.
+     */
+    private function subdomains(string $base, ?string $vtKey): array
+    {
+        $found = [];
+        $add = function (string $name, string $src) use (&$found, $base) {
+            $name = ltrim(strtolower(trim($name)), '*.');
+            if ($name !== '' && str_ends_with($name, $base)) {
+                $found[$name] = $found[$name] ?? $src;
+            }
+        };
+
+        $enum = config('services.osint_enum');
+        $enumToken = $enum['token'] ?: OsintIntegration::keyFor('osint_enum');
+        $enumOn = $this->deep && ! empty($enum['url']) && ! empty($enumToken);
+
+        // subfinder (free CT/passive aggregation — NO VirusTotal quota) runs CONCURRENTLY
+        // with the HTTP pool: start it non-blocking here, read it after the pool, so its
+        // ~15s overlaps the pool and costs ~no extra wall-time. Skipped under a fake runner
+        // (tests) so no real tool spawns.
+        $subfinder = null;
+        if ($this->liveTools && $this->deep) {
+            try {
+                $subfinder = new Process(self::subfinderCommand($base), storage_path('app/subfinder'));
+                $subfinder->setTimeout(15);
+                $subfinder->start();
+            } catch (\Throwable $e) {
+                $subfinder = null;
+            }
+        }
+
+        $responses = Http::pool(function ($pool) use ($base, $vtKey, $enum, $enumToken, $enumOn) {
+            $reqs = [
+                $pool->as('crtsh')->timeout(8)->acceptJson()
+                    ->get('https://crt.sh/', ['q' => '%.'.$base, 'output' => 'json']),
+                $pool->as('certspotter')->timeout(8)->acceptJson()
+                    ->get('https://api.certspotter.com/v1/issuances', ['domain' => $base, 'include_subdomains' => 'true', 'expand' => 'dns_names']),
+            ];
+            // Internet Archive: the capture closest to 1996 is the earliest one it holds.
+            $reqs[] = $pool->as('archive')->timeout(8)->acceptJson()
+                ->get('https://archive.org/wayback/available', ['url' => $base, 'timestamp' => '19960101']);
+            if ($vtKey) {
+                $reqs[] = $pool->as('virustotal')->timeout(10)->acceptJson()->withHeaders(['x-apikey' => $vtKey])
+                    ->get("https://www.virustotal.com/api/v3/domains/{$base}/subdomains", ['limit' => 40]);
+            }
+            if ($enumOn) {
+                // No VT key forwarded — the app already queries VirusTotal directly, so
+                // passing it here would DOUBLE the VT quota per lookup. enum's subfinder
+                // runs on free sources.
+                $reqs[] = $pool->as('enum')->timeout(20)->withHeaders(['x-enum-token' => (string) $enumToken])
+                    ->post(rtrim($enum['url'], '/').'/enum', ['domain' => $base]);
+            }
+
+            return $reqs;
+        });
+
+        $resp = fn (string $k) => ($responses[$k] ?? null) instanceof \Illuminate\Http\Client\Response ? $responses[$k] : null;
+
+        // crt.sh (chronically flaky — certspotter is the CT fallback when it 502s).
+        if (($r = $resp('crtsh')) && $r->ok() && is_array($r->json())) {
+            foreach ($r->json() as $row) {
+                foreach (preg_split('/\s+/', (string) ($row['name_value'] ?? '')) as $name) {
+                    $add($name, 'crt.sh');
+                }
+            }
+            $this->subSources['crt.sh'] = 'ok';
+            $this->ctCerts = count($r->json());
+        } else {
+            $this->subSources['crt.sh'] = 'unavailable'.(($r = $resp('crtsh')) ? ' ('.$r->status().')' : '');
+        }
+
+        // certspotter.
+        if (($r = $resp('certspotter')) && $r->ok() && is_array($r->json())) {
+            foreach ($r->json() as $row) {
+                foreach ((array) ($row['dns_names'] ?? []) as $name) {
+                    $add($name, 'certspotter');
+                }
+            }
+            $this->subSources['certspotter'] = 'ok';
+            $this->ctCerts = max($this->ctCerts ?? 0, count($r->json()));
+        } else {
+            $this->subSources['certspotter'] = 'unavailable';
+        }
+
+        if (($r = $resp('archive')) && $r->ok() && is_array($r->json())) {
+            $this->archiveAnswered = true;
+            $ts = (string) $r->json('archived_snapshots.closest.timestamp', '');
+            $this->firstArchived = strlen($ts) >= 8 ? substr($ts, 0, 4).'-'.substr($ts, 4, 2).'-'.substr($ts, 6, 2) : null;
+        }
+
+        // VirusTotal passive DNS — the only source that sees subdomains hidden behind a
+        // Cloudflare wildcard cert. Page 1 came from the pool; paginate the rest only when a
+        // cursor is present (a domain with >40 subs — uncommon), bounded to keep it quick.
+        if (! $this->deep) {
+            $this->subSources['virustotal'] = 'skipped';
+        } elseif (! $vtKey) {
+            $this->subSources['virustotal'] = 'no key';
+        } elseif (($r = $resp('virustotal')) && $r->ok()) {
+            foreach ((array) $r->json('data', []) as $row) {
+                $add((string) ($row['id'] ?? ''), 'virustotal');
+            }
+            $this->subSources['virustotal'] = 'ok';
+            $cursor = $r->json('meta.cursor');
+            $pages = 1;
+            while ($cursor && $pages < 3) {
+                try {
+                    $vt = Http::withHeaders(['x-apikey' => $vtKey])->timeout(8)->acceptJson()
+                        ->get("https://www.virustotal.com/api/v3/domains/{$base}/subdomains", ['limit' => 40, 'cursor' => $cursor]);
+                    if (! $vt->ok()) {
+                        break;
+                    }
+                    foreach ((array) $vt->json('data', []) as $row) {
+                        $add((string) ($row['id'] ?? ''), 'virustotal');
+                    }
+                    $cursor = $vt->json('meta.cursor');
+                    $pages++;
+                } catch (\Throwable $e) {
+                    break;
+                }
+            }
+        } else {
+            $this->subSources['virustotal'] = 'unavailable';
+        }
+
+        // Dedicated enumeration sidecar (enum/ container).
+        if (! $this->deep) {
+            $this->subSources['enum'] = 'skipped';
+        } elseif (! $enumOn) {
+            $this->subSources['enum'] = 'not configured';
+        } elseif (($r = $resp('enum')) && $r->ok()) {
+            foreach ((array) $r->json('subdomains', []) as $name) {
+                $add((string) $name, 'enum');
+            }
+            $this->subSources['enum'] = 'ok';
+        } else {
+            $this->subSources['enum'] = 'unavailable';
+        }
+
+        // Collect the concurrent subfinder — it ran alongside the pool, so it's usually done.
+        if ($subfinder) {
+            try {
+                $subfinder->wait();
+                foreach (array_filter(array_map('trim', explode("\n", $subfinder->getOutput()))) as $name) {
+                    $add($name, 'subfinder');
+                }
+                $this->subSources['subfinder'] = 'ok';
+            } catch (\Throwable $e) {
+                $this->subSources['subfinder'] = 'unavailable';
+            }
+        }
+
+        ksort($found);
+
+        return array_map(fn ($src, $name) => ['name' => $name, 'source' => $src], $found, array_keys($found));
+    }
+
+    /**
+     * subfinder writes its config + provider-key files next to its cwd when not told
+     * otherwise — under php-fpm that is public/, where nginx served them to anyone.
+     * Point it at storage/ and seed the files so it never needs to create its own.
+     *
+     * @return list<string>
+     */
+    public static function subfinderCommand(string $base): array
+    {
+        $dir = storage_path('app/subfinder');
+        $config = $dir.'/config.yaml';
+        $providers = $dir.'/provider-config.yaml';
+
+        if (! is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        if (! is_file($config)) {
+            file_put_contents($config, "# subfinder config file\n");
+        }
+        if (! is_file($providers)) {
+            file_put_contents($providers, "alienvault: []\n");
+        }
+
+        return ['subfinder', '-silent', '-d', $base, '-timeout', '8', '-config', $config, '-pc', $providers];
+    }
+
+    /**
+     * Probe the certificate at a vetted address, never by name: openssl resolving the
+     * host itself went through the container resolver, so a name pointing inside
+     * (loopback, RFC1918, metadata) made us open TLS to an internal service. Only
+     * the public-resolver answer is used, and only when every address in it is public.
+     *
+     * @param  list<string>  $answers  the A lookup for $host
+     */
+    private function tls(string $host, array $answers): array
+    {
+        $ips = array_values(array_filter($answers, fn (string $a) => filter_var($a, FILTER_VALIDATE_IP) !== false));
+        $public = $ips !== [] && array_filter($ips, fn (string $ip) => ! WebhookUrl::isPublic($ip)) === [];
+
+        $out = $public
+            ? ($this->runner)(['openssl', 's_client', '-connect', $ips[0].':443', '-servername', $host], 5)
+            : '';
+        $issuer = preg_match('/issuer=.*?O\s*=\s*([^,\/\n]+)/', $out, $m) ? trim($m[1]) : null;
+        $notBefore = preg_match('/NotBefore:\s*(.+)/', $out, $m2) ? trim($m2[1]) : null;
+
+        return [
+            'issuer' => $issuer,
+            'not_before' => $notBefore,
+            'has_cert' => str_contains($out, 'BEGIN CERTIFICATE'),
+        ];
+    }
+
+    private function score(array $whois, array $dns, array $subdomains, array $mail, array $web): array
+    {
+        $score = 0;
+        $reasons = [];
+        $age = $whois['created_days'];
+        if ($age !== null && $age <= 7) {
+            $score += 60;  // sub-week registration is a strong phishing signal
+            $reasons[] = "Registered {$age} days ago";
+        } elseif ($age !== null && $age <= 30) {
+            $score += 45;
+            $reasons[] = "Registered {$age} days ago";
+        } elseif ($age !== null && $age <= 365) {
+            $score += 15;
+            $reasons[] = "Registered {$age} days ago — under a year old";
+        }
+        if (! $dns['dmarc']) {
+            $score += 10;
+            $reasons[] = 'No DMARC record';
+        }
+        if (count($subdomains) >= 10) {
+            $score += 15;
+            $reasons[] = count($subdomains).' subdomains — possible kit';
+        }
+        if ($mail['disposable']) {
+            $score += 50;
+            $reasons[] = 'Listed as a disposable mailbox service';
+        }
+        // A domain that takes mail but has never had a website was set up for mail alone.
+        if ($mail['kind'] !== 'none' && $web['present'] === false && ! $mail['free']) {
+            $score += 25;
+            $reasons[] = 'Receives mail but has no website and no certificate or archive history';
+        }
+        if ($mail['kind'] === 'api') {
+            $score += 20;
+            $reasons[] = "Mail is received by {$mail['provider']}, an email API — software reads it, not a mailbox";
+        } elseif ($mail['kind'] === 'forwarding') {
+            $score += 10;
+            $reasons[] = "Mail is forwarded by {$mail['provider']} — the real mailbox is hidden";
+        }
+        $score = min(100, $score);
+        $verdict = $score >= 70 ? 'malicious' : ($score >= 35 ? 'suspicious' : 'clean');
+
+        return compact('score', 'verdict', 'reasons');
+    }
+
+    /**
+     * What the domain is, in plain sentences — the facts an investigator would write
+     * down, whether or not they add to the score.
+     *
+     * @return list<string>
+     */
+    private function profile(array $whois, array $mail, array $web): array
+    {
+        $out = [];
+        if ($mail['free']) {
+            $out[] = 'Free public mailbox provider. Anyone can open an address here, so the domain says nothing about the person.';
+        }
+        if ($web['present'] === false) {
+            $out[] = $mail['kind'] === 'none'
+                ? 'No website and no mail: the domain is registered but unused.'
+                : 'Mail-only domain: no website, no certificate ever issued, never captured by the Internet Archive.';
+        } elseif ($web['present'] === null && ! $web['has_address']) {
+            $out[] = 'No website address. Certificate or archive history could not be checked, so past use is unknown.';
+        }
+        $out[] = match ($mail['kind']) {
+            'none' => 'The domain cannot receive mail (no MX record).',
+            'api' => "Incoming mail goes to {$mail['provider']}, an email API. Messages are handed to software, which is how automated and bulk-created inboxes are built.",
+            'forwarding' => "Incoming mail is forwarded by {$mail['provider']}. The mailbox that finally receives it is not visible.",
+            'gateway' => "Incoming mail passes through {$mail['provider']}, a corporate mail security gateway.",
+            'mailbox' => "Mail is hosted by {$mail['provider']}, a normal mailbox service.",
+            default => 'Mail is received by the domain\'s own server ('.($mail['mx'][0] ?? 'unknown').').',
+        };
+        if ($whois['privacy']) {
+            $out[] = 'The owner is hidden behind a privacy or proxy service ('.trim((string) $whois['registrant_org']).').';
+        } elseif ($whois['registrant_org']) {
+            $out[] = 'Registered to '.$whois['registrant_org'].($whois['registrant_country'] ? ' ('.$whois['registrant_country'].')' : '').'.';
+        }
+
+        return $out;
+    }
+
+    private function allValues(string $out, array $keys): array
+    {
+        $vals = [];
+        foreach (explode("\n", $out) as $line) {
+            foreach ($keys as $k) {
+                if (preg_match('/^\s*'.preg_quote($k, '/').'\s*:\s*(.+)$/i', $line, $m)) {
+                    $vals[strtolower(trim($m[1]))] = trim($m[1]);
+                }
+            }
+        }
+
+        return array_values($vals);
+    }
+
+    private function daysSince(?string $date): ?int
+    {
+        if (! $date) {
+            return null;
+        }
+        try {
+            return (int) now()->diffInDays(\Illuminate\Support\Carbon::parse($date), true);
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+}
