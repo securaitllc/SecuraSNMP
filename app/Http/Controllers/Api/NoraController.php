@@ -1,0 +1,143 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\Circuit;
+use App\Models\NoraReply;
+use App\Models\NoraRequest;
+use App\Services\Lumen\GraphMailbox;
+use App\Services\Lumen\NoraComposer;
+use App\Services\Lumen\NoraGates;
+use App\Services\Lumen\NoraInboxReader;
+use App\Services\Lumen\NoraSender;
+use App\Services\Lumen\NoraTicketRecorder;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Validation\Rule;
+
+/**
+ * Phase 1 of carrier ticketing via Lumen NORA: Nodus writes the email, a human reads
+ * it and clicks Send. The gates warn; they do not block. When NORA replies with a
+ * ticket number, the inbox reader (NoraInboxReader, over Microsoft Graph) records it
+ * on the circuit; the NOC can still enter it by hand.
+ */
+class NoraController extends Controller
+{
+    /** The email as it would be sent, plus the gate warnings, for review. */
+    public function preview(Request $request, Circuit $circuit, NoraComposer $composer, NoraGates $gates): JsonResponse
+    {
+        if (! NoraComposer::handles($circuit)) {
+            return response()->json(['message' => 'This circuit\'s carrier is not handled by NORA.'], 422);
+        }
+        $data = $request->validate([
+            'kind' => ['nullable', Rule::in(NoraComposer::KINDS)],
+            'impact' => ['nullable', Rule::in(NoraComposer::IMPACTS)],
+            'note' => ['nullable', 'string', 'max:2000'],
+        ]);
+
+        return response()->json([
+            'enabled' => (bool) config('nora.enabled'),
+            'to' => config('nora.address'),
+            'from' => config('nora.from_address'),
+            'gates' => $gates->evaluate($circuit),
+            ...$composer->compose($circuit, $data['kind'] ?? 'open_ticket', $data['impact'] ?? null, $data['note'] ?? null),
+        ]);
+    }
+
+    /** Send it. The body may have been edited in the preview; what is sent is what is stored. */
+    public function send(Request $request, Circuit $circuit, NoraComposer $composer, NoraSender $sender): JsonResponse
+    {
+        if (! config('nora.enabled')) {
+            return response()->json(['message' => 'NORA sending is disabled (NORA_ENABLED). The NOC mailbox must be registered with Lumen SMCM first.'], 409);
+        }
+        if (! NoraComposer::handles($circuit)) {
+            return response()->json(['message' => 'This circuit\'s carrier is not handled by NORA.'], 422);
+        }
+        $data = $request->validate([
+            'kind' => ['required', Rule::in(NoraComposer::KINDS)],
+            'impact' => ['nullable', Rule::in(NoraComposer::IMPACTS)],
+            'subject' => ['nullable', 'string', 'max:200'],
+            'body' => ['nullable', 'string', 'max:8000'],
+            'note' => ['nullable', 'string', 'max:2000'],
+        ]);
+
+        $composed = $composer->compose($circuit, $data['kind'], $data['impact'] ?? null, $data['note'] ?? null);
+        $subject = trim($data['subject'] ?? '') ?: $composed['subject'];
+        $body = trim($data['body'] ?? '') ?: $composed['body'];
+        // Symfony wants the addr-spec BARE and adds the angle brackets itself; handing
+        // it "<id@host>" throws RfcComplianceException, which would have 500'd the very
+        // first send the moment NORA_ENABLED was flipped on. Store the wire form (with
+        // brackets) because that is how it comes back in NORA's In-Reply-To.
+        try {
+            $req = $sender->send($circuit, $data['kind'], $subject, $body, $composed['impact'], $request->user()?->name);
+        } catch (\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 502);
+        }
+
+        return response()->json($req, 201);
+    }
+
+    /** Every NORA email about this circuit, newest first. */
+    public function history(Circuit $circuit): JsonResponse
+    {
+        return response()->json(['data' => $circuit->noraRequests()->with('replies:id,nora_request_id,from_address,subject,received_at,ticket_number,body')->limit(50)->get()]);
+    }
+
+    /** Record the ticket number NORA replied with, against the request and the circuit. */
+    public function recordTicket(Request $request, Circuit $circuit, NoraRequest $noraRequest): JsonResponse
+    {
+        abort_unless($noraRequest->circuit_id === $circuit->id, 404);
+        $data = $request->validate(['ticket_number' => ['required', 'string', 'max:64']]);
+
+        return response()->json((new NoraTicketRecorder)->record($noraRequest, $data['ticket_number'], $request->user()?->name));
+    }
+
+    /** Sign in to Graph and read the NOC inbox, without sending or storing anything. */
+    public function graphCheck(GraphMailbox $graph): JsonResponse
+    {
+        if (! GraphMailbox::configured()) {
+            return response()->json(['configured' => false, 'ok' => false, 'enabled' => (bool) config('nora.enabled'),
+                'message' => 'Set NORA_GRAPH_TENANT_ID, NORA_GRAPH_CLIENT_ID, NORA_GRAPH_CLIENT_SECRET and NORA_FROM_ADDRESS.']);
+        }
+        try {
+            $n = count($graph->inboxSince(now()->subDays(7)));
+
+            return response()->json(['configured' => true, 'ok' => true, 'enabled' => (bool) config('nora.enabled'),
+                'mailbox' => config('nora.from_address'), 'inbox_last_7_days' => $n]);
+        } catch (\Throwable $e) {
+            return response()->json(['configured' => true, 'ok' => false, 'enabled' => (bool) config('nora.enabled'),
+                'message' => $e->getMessage()]);
+        }
+    }
+
+    /**
+     * The whole NORA conversation log: each request with what was sent and every reply
+     * in full, plus Lumen mail that matched no request. The circuit view shows only what
+     * the NOC needs; this is the record behind it.
+     */
+    public function mailbox(): JsonResponse
+    {
+        $requests = NoraRequest::with([
+            'circuit:id,site_id,isp_name,circuit_id,status,isp_ticket',
+            'circuit.site:id,name',
+            'replies:id,nora_request_id,from_address,authenticated,subject,received_at,ticket_number,body',
+        ])->latest('sent_at')->limit(100)->get();
+
+        $unmatched = NoraReply::whereNull('nora_request_id')->latest('received_at')->limit(50)
+            ->get(['id', 'from_address', 'authenticated', 'subject', 'received_at', 'ticket_number', 'body']);
+
+        return response()->json([
+            'status' => [
+                'configured' => GraphMailbox::configured(),
+                'enabled' => (bool) config('nora.enabled'),
+                'mailbox' => config('nora.from_address'),
+                'nora_address' => config('nora.address'),
+                'last_read_through' => Cache::get(NoraInboxReader::WATERMARK),
+            ],
+            'requests' => $requests,
+            'unmatched' => $unmatched,
+        ]);
+    }
+}
