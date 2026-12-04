@@ -1,0 +1,18 @@
+/vendor
+/node_modules
+/public/build
+/public/hot
+.env
+.git
+/storage/*.key
+/storage/logs
+/materialize-admin-v13.11.1
+/bootstrap/cache/*.php
+/public/subfinder/
+
+# Never ship working notes, screenshots or local databases in the image
+/*.png
+/*.zip
+/PLAN.md
+/docs
+/database/*.sqlite
