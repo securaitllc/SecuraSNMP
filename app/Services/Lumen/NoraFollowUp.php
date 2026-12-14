@@ -1,0 +1,240 @@
+<?php
+
+namespace App\Services\Lumen;
+
+use App\Models\Circuit;
+use App\Models\IspTask;
+use App\Models\NoraReply;
+use App\Models\NoraRequest;
+use App\Models\TroubleshootingNote;
+use App\Models\User;
+use App\Services\PushNotifier;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+
+/**
+ * What happens after a verified Lumen reply lands on a circuit:
+ *
+ *   1. it goes on the circuit's troubleshooting timeline, so the ticket history reads
+ *      in one place (Lumen's status, and what we did about it);
+ *   2. anything Lumen asks us to DO becomes a task for Help Desk and Admin, pushed to
+ *      their phones;
+ *   3. information Lumen asks for is answered: on its own when every fact is on file
+ *      (the user chose auto-send for that), otherwise as a draft on a task.
+ *
+ * Only ever called for mail NoraInboxReader verified as Lumen (DMARC + compauth). A
+ * forged mail must not be able to make Nodus email the carrier or page the NOC.
+ */
+class NoraFollowUp
+{
+    public const AUTHOR = 'Lumen NORA';
+
+    public const AUTO_KIND = 'info_reply';
+
+    public function __construct(private NoraSender $sender) {}
+
+    /** @param  bool  $mayAnswer  false = never email Lumen on our own (catch-up of old mail) */
+    public function handle(NoraReply $reply, Circuit $circuit, bool $mayAnswer = true): void
+    {
+        $circuit->loadMissing('site');
+        $ticket = $reply->ticket_number ?: $circuit->isp_ticket;
+
+        $this->note($circuit, $this->timelineText($reply, $ticket));
+
+        $found = NoraReplyAnalyzer::analyze((string) $reply->body);
+        $created = [];
+        foreach ($found['tasks'] as $t) {
+            $created[] = $this->task($circuit, $reply, $ticket, $t['kind'], $t['sentence']);
+        }
+
+        if ($found['info'] !== []) {
+            $task = $this->answer($circuit, $reply, $ticket, $found['info'], $mayAnswer);
+            if ($task) {
+                $created[] = $task;
+            }
+        }
+
+        $created = array_filter($created);
+        if ($created !== []) {
+            $this->alert($circuit, $created);
+        }
+    }
+
+    /** Lumen's reply, as one timeline entry: the status block when there is one. */
+    private function timelineText(NoraReply $reply, ?string $ticket): string
+    {
+        $head = 'Lumen update'.($ticket ? " · ticket {$ticket}" : '');
+        $s = NoraStatusParser::parse((string) $reply->body);
+        if ($s) {
+            $lines = [$head, 'Status: '.$s['status']];
+            if ($s['escalation'] || $s['team']) {
+                $lines[] = trim(($s['escalation'] ? 'Escalation: '.$s['escalation'] : '').($s['escalation'] && $s['team'] ? ' · ' : '').($s['team'] ? 'Team: '.$s['team'] : ''));
+            }
+            if ($s['activity']) {
+                $lines[] = 'Latest: '.$s['activity'];
+            }
+            if ($s['next_action']) {
+                $lines[] = 'Next: '.$s['next_action'];
+            }
+
+            return Str::limit(implode("\n", $lines), 2000, '…');
+        }
+
+        // Not a status block: what Lumen wrote, without the quoted history.
+        $body = preg_split('/^\s*(>|-{2,}\s*Original Message|_{5,}|From:\s|On .+wrote:\s*$)/im', (string) $reply->body)[0] ?? '';
+
+        return Str::limit($head."\n".trim($body), 2000, '…');
+    }
+
+    private function task(Circuit $circuit, NoraReply $reply, ?string $ticket, string $kind, string $sentence, array $extra = []): ?IspTask
+    {
+        return IspTask::create([
+            'circuit_id' => $circuit->id,
+            'nora_reply_id' => $reply->id,
+            'ticket_number' => $ticket,
+            'kind' => $kind,
+            'title' => NoraReplyAnalyzer::TASK_TITLES[$kind] ?? 'Lumen asked for something',
+            'detail' => Str::limit($sentence, 1000, '…'),
+            'status' => 'open',
+        ] + $extra);
+    }
+
+    /**
+     * Answer an information request: send it when every fact is on file and auto-answer
+     * is allowed, else leave a task holding the draft for a person to finish and send.
+     *
+     * @param  list<string>  $asked
+     */
+    private function answer(Circuit $circuit, NoraReply $reply, ?string $ticket, array $asked, bool $mayAnswer = true): ?IspTask
+    {
+        $facts = $this->facts($circuit, $asked);
+        $missing = array_values(array_diff($asked, array_keys($facts)));
+        [$subject, $body] = $this->draft($circuit, $ticket, $facts, $missing);
+
+        if ($missing === [] && $mayAnswer && $this->mayAutoAnswer($circuit)) {
+            try {
+                $req = $this->sender->send($circuit, self::AUTO_KIND, $subject, $body, 'medium', 'Nodus (automatic)');
+                $this->note($circuit, "Nodus answered Lumen automatically (ticket {$ticket}):\n".implode("\n", $facts), $req);
+
+                return null;
+            } catch (\Throwable $e) {
+                Log::warning('NORA auto-answer failed; left as a task', ['circuit' => $circuit->id, 'error' => $e->getMessage()]);
+            }
+        }
+
+        $sentence = 'Lumen asked for: '.implode(', ', array_map(fn ($k) => self::INFO_LABEL[$k] ?? $k, $asked)).'.';
+
+        return $this->task($circuit, $reply, $ticket, 'provide_info', $sentence, ['draft_subject' => $subject, 'draft_body' => $body]);
+    }
+
+    private const INFO_LABEL = [
+        'address' => 'site address', 'contact' => 'site contact', 'account' => 'account number',
+        'circuit' => 'circuit ID', 'hours' => 'site access hours', 'other_info' => 'other information (read the email)',
+    ];
+
+    /**
+     * The requested facts Nodus actually has, as "Label: value" lines.
+     *
+     * @param  list<string>  $asked
+     * @return array<string, string>
+     */
+    private function facts(Circuit $circuit, array $asked): array
+    {
+        $site = $circuit->site;
+        $out = [];
+        foreach ($asked as $k) {
+            $v = match ($k) {
+                'address' => filled($site?->address) ? 'Site address: '.$site->address : null,
+                'contact' => $this->contactLine($site),
+                'account' => filled($circuit->account_number) ? 'Account number: '.$circuit->account_number : null,
+                'circuit' => filled($circuit->circuit_id) ? 'Circuit ID: '.$circuit->circuit_id : null,
+                default => null,
+            };
+            if ($v !== null) {
+                $out[$k] = $v;
+            }
+        }
+
+        return $out;
+    }
+
+    private function contactLine($site): ?string
+    {
+        if (! $site) {
+            return null;
+        }
+        $people = collect([
+            ['Office manager', $site->om_name, $site->om_phone, $site->om_ext],
+            ['General manager', $site->gm_name, $site->gm_phone, $site->gm_ext],
+            ['Service manager', $site->sm_name, $site->sm_phone, $site->sm_ext],
+        ])->filter(fn ($p) => filled($p[1]) && filled($p[2]))
+            ->map(fn ($p) => "{$p[0]} {$p[1]}, {$p[2]}".(filled($p[3]) ? " ext {$p[3]}" : ''));
+        if (filled($site->main_phone)) {
+            $people->push('Main line '.$site->main_phone);
+        }
+
+        return $people->isEmpty() ? null : 'Site contact: '.$people->implode('; ');
+    }
+
+    /** @return array{0: string, 1: string} */
+    private function draft(Circuit $circuit, ?string $ticket, array $facts, array $missing): array
+    {
+        $subject = 'Requested information — '.($ticket ? "ticket {$ticket} — " : '').$circuit->circuit_id;
+        $lines = ['Hello Lumen NORA,', '', 'Here is the information you asked for'.($ticket ? " on ticket {$ticket}" : '').'.', ''];
+        $lines[] = 'Circuit ID: '.$circuit->circuit_id;
+        if ($ticket) {
+            $lines[] = 'Ticket number: '.$ticket;
+        }
+        $lines[] = 'Site: '.NoraComposer::siteLabel($circuit);
+        foreach ($facts as $k => $line) {
+            if ($k !== 'circuit') {
+                $lines[] = $line;
+            }
+        }
+        foreach ($missing as $k) {
+            $lines[] = '['.ucfirst(self::INFO_LABEL[$k] ?? $k).': PLEASE FILL IN]';
+        }
+        $lines[] = '';
+        $lines[] = 'NOC contact: '.config('nora.from_name').' <'.config('nora.from_address').'>';
+
+        return [$subject, implode("\n", $lines)];
+    }
+
+    private function mayAutoAnswer(Circuit $circuit): bool
+    {
+        if (! config('nora.enabled') || ! config('nora.auto_answer') || ! NoraComposer::handles($circuit)) {
+            return false;
+        }
+        $sentToday = NoraRequest::where('circuit_id', $circuit->id)->where('kind', self::AUTO_KIND)
+            ->where('sent_at', '>=', now()->subDay())->count();
+
+        return $sentToday < max(0, (int) config('nora.auto_answer_daily_cap'));
+    }
+
+    private function note(Circuit $circuit, string $body, ?NoraRequest $req = null): void
+    {
+        TroubleshootingNote::create([
+            'site_id' => $circuit->site_id,
+            'circuit_id' => $circuit->id,
+            'user_id' => null,
+            'author_name' => $req ? 'Nodus' : self::AUTHOR,
+            'body' => Str::limit($body, 2000, '…'),
+        ]);
+    }
+
+    /** @param list<IspTask> $tasks */
+    private function alert(Circuit $circuit, array $tasks): void
+    {
+        $ids = User::query()->whereIn('role', ['helpdesk', 'admin', 'super_admin'])
+            ->where(fn ($q) => $q->whereNull('is_active')->orWhere('is_active', true))
+            ->pluck('id')->all();
+        $site = NoraComposer::siteLabel($circuit);
+        $first = $tasks[0];
+        $more = count($tasks) > 1 ? ' (+'.(count($tasks) - 1).' more)' : '';
+        try {
+            PushNotifier::toUsers($ids, 'isp_task', 'warning', "Lumen task: {$first->title}{$more}", "{$site} · {$circuit->circuit_id}\n".Str::limit((string) $first->detail, 160), ['url' => '/isp-tasks', 'alarm_id' => 'isp-task-'.$first->id]);
+        } catch (\Throwable $e) {
+            Log::warning('ISP task push failed', ['error' => $e->getMessage()]);
+        }
+    }
+}
