@@ -1,0 +1,51 @@
+Hello Massey Services NOC,
+
+Thank you for reaching out. You have requested a repair ticket for circuit 445452012 at site #004 (address removed), reporting intermittent packet loss. We have run diagnostics on the circuit — please review the results below.
+
+Here is what we have captured from your message — please correct anything that is wrong; there is no need to restate what is right:
+
+  *   Circuit ID: 445452012
+  *   Issue type: Intermittent packet loss (lossy on 15% of polls, peak 40% loss)
+  *   When first noticed: Not recorded
+  *   Still occurring: Yes
+  *   Local equipment validated: Not stated
+  *   Site contact: 000-000-0000
+
+We still need the following before we can raise the ticket:
+
+  1.  Has the operation of the local equipment been validated? [Yes/No]
+  2.  May we perform remote intrusive testing? [Yes/No — if yes, please provide a specific date and time or 24x7]
+  3.  How long do the outages typically last?
+  4.  Any pattern to when it occurs? (time of day, specific days, etc.)
+
+The diagnostics results for your service are shown below.
+
+Service ID: 445452012
+Results Summary NEEDS ATTENTION
+Most Probable Root Cause
+
+All network checks on our end are showing your connection as healthy and active. The only flag raised was an inability to receive a ping response from your equipment, which is commonly caused by a firewall or router setting that blocks this type of test traffic — this is not necessarily an indication of a service problem.
+
+Recommended Next Actions
+
+  *   Verify active traffic flow — confirm whether your users at the site are able to access the internet and internal resources normally; if traffic is passing, the ping failure is likely due to your firewall blocking test traffic.
+  *   Check your firewall/router settings — if you manage your own edge device, verify whether ICMP (ping) responses are disabled or filtered, as this is a common security configuration that can cause false alerts like this one.
+  *   If actual connectivity issues are being experienced by end users despite the above checks, please open a support ticket with Lumen for further investigation, as all provider-side diagnostics are currently passing.
+
+SERVICE ALARMS PASS
+No equipment alarms found over the last 72 hours.
+PING NEEDS ATTENTION
+We have identified a potential connectivity issue between the Lumen network and the customer site that needs further investigation. Please note that it is common practice to filter ICMP packets for security reasons, so this might not be an actual problem.
+
+
+Thanks for the details on your new trouble ticket request today.
+
+How did I do?
+
+Tap a rating below to open your reply, then send.
+
+________________________________
+From: Massey Services NOC <noc@example.test>
+Subject: Repair ticket request — 445452012 (#004)
+
+Please open a repair ticket for the following service.
