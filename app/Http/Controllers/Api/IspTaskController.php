@@ -1,0 +1,152 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\IspTask;
+use App\Models\TroubleshootingNote;
+use App\Services\Lumen\NoraComposer;
+use App\Services\Lumen\NoraFollowUp;
+use App\Services\Lumen\NoraSender;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Str;
+
+/**
+ * Tasks Lumen asked of us (see NoraFollowUp). Help Desk and up work them: claim, do
+ * the work, close with a note. Closing writes the note on the circuit's timeline and,
+ * when asked, tells Lumen in the same words.
+ */
+class IspTaskController extends Controller
+{
+    public function index(Request $request): JsonResponse
+    {
+        $done = $request->query('state') === 'done';
+        $tasks = IspTask::query()
+            ->with(['circuit:id,site_id,isp_name,circuit_id,status,isp_ticket', 'circuit.site:id,name,site_number', 'claimer:id,name',
+                // Lumen's email in full, and the request of ours it answers: the card shows both.
+                'reply:id,nora_request_id,subject,received_at,from_address,body', 'reply.request:id,kind,subject,body,sent_at,sent_by'])
+            ->when($done, fn ($q) => $q->whereIn('status', ['done', 'dismissed'])->latest('done_at')->limit(100),
+                fn ($q) => $q->active()->oldest())
+            ->get();
+
+        return response()->json([
+            'data' => $tasks,
+            'open' => IspTask::active()->count(),
+            'nora_enabled' => (bool) config('nora.enabled'),
+            'nora_address' => (string) config('nora.address'),
+        ]);
+    }
+
+    public function claim(Request $request, IspTask $task): JsonResponse
+    {
+        abort_unless(in_array($task->status, ['open', 'claimed'], true), 422, 'This task is already closed.');
+        $task->update(['status' => 'claimed', 'claimed_by' => $request->user()->id, 'claimed_at' => now()]);
+
+        return response()->json($task->fresh(['claimer:id,name']));
+    }
+
+    /** Close a task with what was done. Optionally tell Lumen on the ticket. */
+    public function done(Request $request, IspTask $task, NoraComposer $composer, NoraSender $sender): JsonResponse
+    {
+        abort_unless(in_array($task->status, ['open', 'claimed'], true), 422, 'This task is already closed.');
+        $data = $request->validate([
+            'note' => ['required', 'string', 'max:2000'],
+            'tell_lumen' => ['sometimes', 'boolean'],
+        ]);
+        $note = trim($data['note']);
+        $user = $request->user();
+        $circuit = $task->circuit;
+
+        $warning = null;
+        $sentId = null;
+        if (! empty($data['tell_lumen'])) {
+            // Same gates as NoraController::send: an analyst, sending on, a carrier NORA serves.
+            if (\App\Support\Roles::rank($user->role) < \App\Support\Roles::rank('analyst')) {
+                $warning = 'Not sent to Lumen: only an analyst or above can email the carrier.';
+            } elseif (! config('nora.enabled')) {
+                $warning = 'Not sent to Lumen: NORA sending is off.';
+            } elseif (! $circuit || ! NoraComposer::handles($circuit)) {
+                $warning = 'Not sent: this circuit\'s carrier is not handled by NORA.';
+            } else {
+                try {
+                    $mail = $composer->compose($circuit, 'add_note', null, "{$task->title}: {$note}");
+                    $sentId = $sender->send($circuit, 'add_note', $mail['subject'], $mail['body'], $mail['impact'], $user->name)->id;
+                } catch (\Throwable $e) {
+                    $warning = 'Not sent to Lumen: '.Str::limit($e->getMessage(), 200);
+                }
+            }
+        }
+
+        $task->update([
+            'status' => 'done', 'done_by' => $user->id, 'done_by_name' => $user->name, 'done_at' => now(),
+            'done_note' => $note, 'sent_request_id' => $sentId ?? $task->sent_request_id,
+        ]);
+        $this->timeline($task, $user, "Done: {$task->title}\n{$note}".($sentId ? "\n(Told Lumen on the ticket.)" : ''));
+
+        return response()->json(['task' => $task->fresh(), 'warning' => $warning]);
+    }
+
+    public function dismiss(Request $request, IspTask $task): JsonResponse
+    {
+        abort_unless(in_array($task->status, ['open', 'claimed'], true), 422, 'This task is already closed.');
+        $data = $request->validate(['note' => ['required', 'string', 'max:2000']]);
+        $user = $request->user();
+        $task->update(['status' => 'dismissed', 'done_by' => $user->id, 'done_by_name' => $user->name, 'done_at' => now(), 'done_note' => trim($data['note'])]);
+        $this->timeline($task, $user, "Dismissed: {$task->title}\n".trim($data['note']));
+
+        return response()->json(['task' => $task->fresh()]);
+    }
+
+    /** Send the (edited) information draft of a provide_info task to Lumen. */
+    public function send(Request $request, IspTask $task, NoraSender $sender): JsonResponse
+    {
+        abort_unless($task->kind === 'provide_info' && in_array($task->status, ['open', 'claimed'], true), 422, 'Only an open information request can be sent.');
+        abort_unless(config('nora.enabled'), 422, 'NORA sending is off.');
+        abort_unless($task->circuit && NoraComposer::handles($task->circuit), 422, 'This circuit\'s carrier is not handled by NORA.');
+        $data = $request->validate([
+            'subject' => ['required', 'string', 'max:250'],
+            'body' => ['required', 'string', 'max:10000'],
+        ]);
+        abort_if(str_contains($data['body'], 'PLEASE FILL IN'), 422, 'Fill in every [... PLEASE FILL IN] line before sending.');
+
+        $user = $request->user();
+        // One send at a time per task: two clicks, or two people, must not email Lumen
+        // twice. The lock expires on its own, so a crashed send cannot strand the task.
+        $lock = \Illuminate\Support\Facades\Cache::lock("isp-task-send:{$task->id}", 90);
+        abort_unless($lock->get(), 409, 'This task is already being sent.');
+        if (! in_array($task->fresh()->status, ['open', 'claimed'], true)) {
+            $lock->release();
+            abort(422, 'Only an open information request can be sent.');
+        }
+        try {
+            // In the thread of the Lumen email that asked, as NORA requires.
+            $req = $sender->send($task->circuit, NoraFollowUp::AUTO_KIND, $data['subject'], $data['body'], 'medium', $user->name, $task->reply);
+        } catch (\Throwable $e) {
+            $lock->release();
+
+            return response()->json(['message' => 'Lumen did not get it: '.Str::limit($e->getMessage(), 200)], 502);
+        }
+
+        $task->update([
+            'status' => 'done', 'done_by' => $user->id, 'done_by_name' => $user->name, 'done_at' => now(),
+            'done_note' => 'Sent the requested information to Lumen.', 'sent_request_id' => $req->id,
+            'draft_subject' => $data['subject'], 'draft_body' => $data['body'],
+        ]);
+        $this->timeline($task, $user, "Sent Lumen the information it asked for:\n".Str::limit($data['body'], 1500));
+        $lock->release();
+
+        return response()->json(['task' => $task->fresh()]);
+    }
+
+    private function timeline(IspTask $task, $user, string $body): void
+    {
+        TroubleshootingNote::create([
+            'site_id' => $task->circuit?->site_id,
+            'circuit_id' => $task->circuit_id,
+            'user_id' => $user->id,
+            'author_name' => $user->name,
+            'body' => Str::limit(($task->ticket_number ? "Ticket {$task->ticket_number} · " : '').$body, 2000, '…'),
+        ]);
+    }
+}
