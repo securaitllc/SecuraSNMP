@@ -1,0 +1,107 @@
+// Nodus design tokens: the one place to change the look of every page, desktop
+// and phone. Pages and components read these variables and never carry their own
+// colours, corner sizes or type sizes.
+//
+//   Colours  --noc-*   dark by default, light under .v-theme--light.
+//   Shape    --nx-radius-*
+//   Type     --nx-font, --nx-mono, --nx-text*, --nx-title, --nx-figure*
+//   Rhythm   --nx-row, --nx-head-row, --nx-gap
+//
+// Severity is not a token to restyle: red, amber and green keep their meaning.
+// .nx-dark pins a screen to the dark set whatever the theme (login, wallboard).
+
+:root {
+  // Shape
+  --nx-radius-item: 8px;      // rows inside a menu
+  --nx-radius-control: 10px;  // buttons, segmented toggles
+  --nx-radius-field: 12px;    // inputs
+  --nx-radius-note: 14px;     // alerts, menus, small cards
+  --nx-radius-panel: 18px;    // cards, tiles, lists
+  --nx-radius-lg: 22px;       // dialogs, drawers, floating bars
+  --nx-radius-pill: 999px;
+
+  // Type
+  --nx-font: 'IBM Plex Sans', 'Helvetica Neue', Arial, system-ui, sans-serif;
+  --nx-mono: 'IBM Plex Mono', ui-monospace, Menlo, monospace;
+  --nx-text: 13px;
+  --nx-text-sm: 12px;
+  --nx-text-xs: 11px;
+  --nx-title: 22px;
+  --nx-figure: 40px;          // headline number on a tile
+  --nx-figure-phone: 34px;
+
+  // Rhythm
+  --nx-row: 46px;
+  --nx-head-row: 40px;
+  --nx-control: 36px;
+  --nx-gap: 16px;
+
+  // The accent follows the Vuetify primary so the two never drift apart.
+  --nx-accent: rgb(var(--v-theme-primary));
+  --nx-on-accent: rgb(var(--v-theme-on-primary));
+  --nx-row-hover: rgba(255, 255, 255, 0.035);
+
+  // Names the older Foundation rules still read.
+  --nodus-rule: var(--noc-line);
+  --nodus-radius: 16px;
+  --nodus-radius-sm: var(--nx-radius-control);
+  --nodus-ink-dim: var(--noc-ink-3);
+}
+.v-theme--light { --nodus-rule: var(--noc-line); --nodus-ink-dim: var(--noc-ink-3); --nx-row-hover: rgba(16, 24, 40, 0.035); }
+.nx-dark { --nx-accent: #b9f03c; --nx-on-accent: #10140a; --nx-row-hover: rgba(255, 255, 255, 0.035); color-scheme: dark; }
+
+// Colours
+:root,
+.nx-skin,
+.nx-dark {
+  --noc-glass: rgba(15, 19, 27, 0.72);
+  --noc-glass-2: rgba(255, 255, 255, 0.05);
+  --noc-line: rgba(255, 255, 255, 0.09);
+  --noc-ink: #f2f5f9;
+  --noc-ink-2: rgba(226, 232, 242, 0.62);
+  --noc-ink-3: rgba(226, 232, 242, 0.38);
+  --noc-good: #b9f03c;
+  --noc-good-soft: rgba(185, 240, 60, 0.16);
+  --noc-bad: #ff5a60;
+  --noc-warn: #ffb224;
+  --noc-mute: #7d8798;
+  --noc-track: rgba(255, 255, 255, 0.08);
+  --noc-on-accent: #10140a;
+  --noc-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.7);
+  --noc-edge: #0a0d13;
+  --noc-land: #161c27;
+  --noc-card: #131924;
+  --noc-canvas: #0a0d13;
+  --noc-dot: rgba(255, 255, 255, 0.07);
+  --noc-wire: rgba(226, 232, 242, 0.26);
+  --noc-overlay: #a78bfa;
+  --noc-flow: #3ccfe6;
+  --noc-border: rgba(255, 255, 255, 0.13);
+}
+
+.v-theme--light,
+.v-theme--light .nx-skin {
+  --noc-glass: rgba(255, 255, 255, 0.78);
+  --noc-glass-2: rgba(16, 24, 40, 0.04);
+  --noc-line: rgba(16, 24, 40, 0.1);
+  --noc-ink: #131a26;
+  --noc-ink-2: rgba(19, 26, 38, 0.64);
+  --noc-ink-3: rgba(19, 26, 38, 0.42);
+  --noc-good: #4f9a12;
+  --noc-good-soft: rgba(79, 154, 18, 0.14);
+  --noc-bad: #d93a40;
+  --noc-warn: #c27a06;
+  --noc-mute: #8a94a3;
+  --noc-track: rgba(16, 24, 40, 0.09);
+  --noc-on-accent: #fff;
+  --noc-shadow: 0 24px 60px -24px rgba(30, 45, 70, 0.35);
+  --noc-edge: #dfe5ec;
+  --noc-land: #f6f8fa;
+  --noc-card: #ffffff;
+  --noc-canvas: #eef1f5;
+  --noc-dot: rgba(16, 24, 40, 0.1);
+  --noc-wire: rgba(16, 24, 40, 0.3);
+  --noc-overlay: #6d4fd6;
+  --noc-flow: #0b8fa8;
+  --noc-border: rgba(16, 24, 40, 0.16);
+}
