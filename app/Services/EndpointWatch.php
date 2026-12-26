@@ -1,0 +1,300 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\ArpEntry;
+use App\Models\EndpointBaseline;
+use App\Models\EndpointVerdict;
+use Carbon\CarbonInterface;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Finds endpoints on the network that nobody has said are ours.
+ *
+ * The sensor is the switch forwarding tables the MAC poller already stores: every
+ * address a switch has learned, the port and the VLAN. What was missing is the other
+ * half, a list of what belongs. Nobody keeps one, so it is built by baselining: an
+ * operator accepts what is on a site today, and every address that turns up afterwards
+ * is a new arrival to judge.
+ *
+ * Three kinds of address are deliberately not judged, and are reported as such rather
+ * than counted as fine:
+ *
+ *  - Guest VLANs. Strangers are expected there.
+ *  - Private (randomised) addresses behind an access point. A phone on Wi-Fi invents a
+ *    new MAC per network and can rotate it, so it can be neither recognised nor
+ *    baselined.
+ *  - Anything no switch holds any more. It has left the network.
+ *
+ * Every one of those exemptions is something a person plugging in a device would like
+ * to fall under, so none of them may rest on what the device itself controls:
+ *
+ *  - "Behind an access point" needs three things: the switch names an access point or
+ *    switch on that port over LLDP, that neighbour's own address has been accepted as
+ *    known at the site, AND the switch has learned that address on that same port. LLDP alone is only what the neighbour says about itself, so
+ *    a device announcing itself as an access point earns nothing until an operator has
+ *    accepted it. It never comes from how many addresses the port carries either: a
+ *    hub with a few made-up addresses would otherwise hide itself. Such a port is
+ *    reported as crowded, or as an unconfirmed access point, and everything on it is
+ *    judged.
+ *
+ * What this cannot catch is a device that copies the address of one already accepted.
+ * That is the limit of any list of addresses, and it is what 802.1X is for.
+ *  - The guest exemption holds only if the address is on guest VLANs and nowhere else.
+ *    One sighting on a corporate VLAN and it is judged.
+ */
+class EndpointWatch
+{
+    /** An address no switch has seen for this long has left the network. */
+    public const FRESH_DAYS = 7;
+
+    /**
+     * The most addresses an access port carries: a handset, the PC behind it, a dock.
+     * More than that with no LLDP neighbour means a hub or an unmanaged switch.
+     */
+    public const ACCESS_PORT_MAX = 4;
+
+    public const CAP = 1000;
+
+    /** LLDP neighbour types that make a port a shared one by design. */
+    private const INFRASTRUCTURE = ['ap', 'switch', 'router'];
+
+    /** "device id|port" => LLDP system names announced there; filled by infrastructurePorts(). */
+    private array $neighbourNames = [];
+
+    /** Statuses in the order they are listed, the ones needing a person first. */
+    private const ORDER = ['unauthorized' => 0, 'new' => 1, 'unreviewed' => 2, 'private' => 3, 'guest' => 4, 'known' => 5];
+
+    /**
+     * Every endpoint currently on the network, one row per site and address.
+     *
+     * @return array{rows: list<array<string,mixed>>, sites: array<int,array<string,mixed>>}
+     */
+    public function survey(?int $siteId = null, ?CarbonInterface $now = null): array
+    {
+        $now ??= now();
+        $cut = $now->copy()->subDays(self::FRESH_DAYS);
+
+        $sightings = DB::table('mac_addresses')
+            ->join('devices', 'devices.id', '=', 'mac_addresses.device_id')
+            ->leftJoin('device_interfaces', 'device_interfaces.id', '=', 'mac_addresses.device_interface_id')
+            ->whereNotNull('devices.site_id')
+            ->where('mac_addresses.last_seen_at', '>=', $cut)
+            // Only what a switch still holds. A departed address must neither be
+            // listed nor make a port look busier than it is.
+            ->whereNull('mac_addresses.absent_since')
+            ->when($siteId, fn ($q, $id) => $q->where('devices.site_id', $id))
+            ->orderBy('mac_addresses.id')
+            ->get([
+                'mac_addresses.mac', 'mac_addresses.vlan', 'mac_addresses.oui_vendor',
+                'mac_addresses.device_id', 'mac_addresses.device_interface_id',
+                'mac_addresses.first_seen_at', 'mac_addresses.last_seen_at',
+                'devices.site_id', 'devices.name as device_name',
+                'device_interfaces.if_name as interface_name',
+            ]);
+
+        $perPort = [];
+        foreach ($sightings as $s) {
+            if ($s->device_interface_id !== null) {
+                $perPort[$s->device_interface_id][$s->mac] = true;
+            }
+        }
+
+        $this->neighbourNames = [];
+        $infrastructure = $this->infrastructurePorts($sightings->pluck('device_id')->unique()->all());
+
+        // One endpoint per site and address. The sighting on the least-shared port is
+        // where it is attached; first and last seen, and the VLANs, span every sighting.
+        $endpoints = [];
+        foreach ($sightings as $s) {
+            $key = $s->site_id.'|'.$s->mac;
+            $load = $s->device_interface_id === null ? PHP_INT_MAX : count($perPort[$s->device_interface_id]);
+            $e = $endpoints[$key] ?? null;
+            $vlans = ($e['vlans'] ?? []) + [strtolower((string) $s->vlan) => true];
+
+            if ($e === null || $load < $e['port_load']) {
+                $endpoints[$key] = [
+                    'mac' => $s->mac, 'site_id' => (int) $s->site_id, 'vlan' => (string) $s->vlan,
+                    'vendor' => $s->oui_vendor, 'device_id' => (int) $s->device_id,
+                    'device_name' => $s->device_name, 'interface_name' => $s->interface_name,
+                    'port_load' => $load,
+                    'on_port' => $s->device_interface_id === null ? [] : $perPort[$s->device_interface_id],
+                    // The addresses of the access points or switches LLDP names on this port.
+                    'neighbours' => $infrastructure[$s->device_id.'|'.self::portKey($s->interface_name)] ?? null,
+                    // What the neighbour calls itself over LLDP. Shown, never trusted.
+                    'neighbour_name' => implode(', ', array_unique($this->neighbourNames[$s->device_id.'|'.self::portKey($s->interface_name)] ?? [])) ?: null,
+                    'first_seen_at' => $e ? min($e['first_seen_at'], $s->first_seen_at) : $s->first_seen_at,
+                    'last_seen_at' => $e ? max($e['last_seen_at'], $s->last_seen_at) : $s->last_seen_at,
+                ];
+            } else {
+                $endpoints[$key]['first_seen_at'] = min($e['first_seen_at'], $s->first_seen_at);
+                $endpoints[$key]['last_seen_at'] = max($e['last_seen_at'], $s->last_seen_at);
+            }
+            $endpoints[$key]['vlans'] = $vlans;
+        }
+
+        $verdicts = [];
+        foreach (EndpointVerdict::query()->get(['mac', 'scope_site_id', 'verdict', 'label', 'note']) as $v) {
+            $verdicts[$v->mac][(int) $v->scope_site_id] = $v;
+        }
+        $baselines = EndpointBaseline::query()->get(['site_id', 'baselined_at', 'endpoints'])->keyBy('site_id');
+        $ignored = config('endpoints.ignore_vlans', []);
+
+        $rows = [];
+        $sites = [];
+        foreach ($endpoints as $e) {
+            // A person's verdict holds everywhere; a baseline's only at its own site.
+            $verdict = $verdicts[$e['mac']][EndpointVerdict::EVERYWHERE] ?? $verdicts[$e['mac']][$e['site_id']] ?? null;
+            $private = self::isPrivateAddress($e['mac']);
+            $knownAt = fn (string $mac) => (($verdicts[$mac][EndpointVerdict::EVERYWHERE] ?? $verdicts[$mac][$e['site_id']] ?? null)?->verdict) === EndpointVerdict::KNOWN;
+            // The neighbour's own address is not "behind" itself, so an access point
+            // is never set aside on its own word.
+            // Every neighbour named on the port must be accepted AND be an address the
+            // switch has itself learned on that port. Announcing the address of an
+            // access point that sits on another port earns nothing.
+            $accepted = $e['neighbours'] !== null && $e['neighbours'] !== []
+                && ! in_array($e['mac'], $e['neighbours'], true)
+                && array_filter($e['neighbours'], fn ($mac) => ! $knownAt($mac) || ! isset($e['on_port'][$mac])) === [];
+            $attachment = match (true) {
+                $accepted => 'shared',
+                $e['neighbours'] !== null => 'unconfirmed',
+                $e['port_load'] > self::ACCESS_PORT_MAX => 'crowded',
+                default => 'wired',
+            };
+            $guestOnly = $ignored !== [] && array_diff(array_keys($e['vlans']), $ignored) === [];
+
+            $status = match (true) {
+                $verdict?->verdict === EndpointVerdict::UNAUTHORIZED => 'unauthorized',
+                $verdict?->verdict === EndpointVerdict::KNOWN => 'known',
+                $guestOnly => 'guest',
+                $private && $attachment === 'shared' => 'private',
+                $baselines->has($e['site_id']) => 'new',
+                default => 'unreviewed',
+            };
+
+            $rows[] = [
+                'mac' => $e['mac'], 'site_id' => $e['site_id'], 'vlan' => $e['vlan'], 'vendor' => $e['vendor'],
+                'device_id' => $e['device_id'], 'device_name' => $e['device_name'],
+                'interface_name' => $e['interface_name'],
+                'attachment' => $attachment,
+                'neighbour_name' => $e['neighbour_name'],
+                'private_address' => $private,
+                'status' => $status,
+                'label' => $verdict?->label, 'note' => $verdict?->note,
+                // The store keeps UTC without a zone; say so, or the browser reads it as local.
+                'first_seen_at' => Carbon::parse($e['first_seen_at'])->toIso8601String(),
+                'last_seen_at' => Carbon::parse($e['last_seen_at'])->toIso8601String(),
+            ];
+
+            $sites[$e['site_id']] ??= ['site_id' => $e['site_id'], 'unauthorized' => 0, 'new' => 0, 'unreviewed' => 0, 'private' => 0, 'guest' => 0, 'known' => 0];
+            $sites[$e['site_id']][$status]++;
+        }
+
+        foreach ($sites as $id => &$s) {
+            $s['baselined_at'] = $baselines->get($id)?->baselined_at;
+        }
+        unset($s);
+
+        usort($rows, fn ($a, $b) => [self::ORDER[$a['status']], $b['first_seen_at']] <=> [self::ORDER[$b['status']], $a['first_seen_at']]);
+
+        return ['rows' => $rows, 'sites' => $sites];
+    }
+
+    /**
+     * Ports where the switch names an access point, switch or router as its neighbour:
+     * "device id|port" => the addresses those neighbours announce. A neighbour that
+     * announces no address can never be accepted, so its port is never trusted.
+     */
+    private function infrastructurePorts(array $deviceIds): array
+    {
+        $ports = [];
+        foreach (array_chunk($deviceIds, 500) as $chunk) {
+            DB::table('lldp_neighbors')
+                ->whereIn('device_id', $chunk)
+                ->whereIn('neighbor_type', self::INFRASTRUCTURE)
+                ->whereNull('absent_since')
+                ->whereNotNull('local_port')
+                ->get(['device_id', 'local_port', 'remote_mac', 'remote_sysname'])
+                ->each(function ($n) use (&$ports) {
+                    $key = $n->device_id.'|'.self::portKey($n->local_port);
+                    $ports[$key] ??= [];
+                    if ($n->remote_mac) {
+                        $ports[$key][] = strtoupper($n->remote_mac);
+                    }
+                    if ($n->remote_sysname) {
+                        $this->neighbourNames[$key][] = $n->remote_sysname;
+                    }
+                });
+        }
+
+        return $ports;
+    }
+
+    /** ge-0/0/24 and ge-0/0/24.0 are the same port: LLDP and the FDB disagree on the unit. */
+    private static function portKey(?string $name): string
+    {
+        return strtolower((string) preg_replace('/\.\d+$/', '', (string) $name));
+    }
+
+    /** Attach the address each endpoint answers on, from the site's ARP tables. */
+    public function withAddresses(array $rows): array
+    {
+        $ips = ArpEntry::addressesFor(array_column($rows, 'mac'));
+
+        return array_map(fn ($r) => $r + ['ip' => $ips["{$r['mac']}|{$r['site_id']}"] ?? null], $rows);
+    }
+
+    /**
+     * Accept the endpoints an operator has just reviewed on a site as known there.
+     *
+     * Only the addresses the operator's list actually showed ($reviewed) are accepted,
+     * and only those that are still open now. Anything that appeared after the list was
+     * loaded, or sat beyond what the list could show, stays open. On a site that already
+     * has a baseline the new arrivals are exactly what the baseline exists to catch, so
+     * they are accepted only when $acceptNew says so.
+     *
+     * The acceptance holds at this site only. Addresses already judged keep their
+     * verdict, so an "unauthorized" is never cleared here. Guest addresses are left
+     * out, and so is every private (made-up) address wherever it is plugged in: one
+     * cannot be recognised again, so accepting it in bulk would only teach the list an
+     * address anybody can invent. A person can still accept one by hand.
+     *
+     * @param  list<string>  $reviewed  the addresses on the list the operator reviewed
+     */
+    public function baseline(int $siteId, ?int $userId, array $reviewed, bool $acceptNew = false, ?CarbonInterface $now = null): int
+    {
+        $now ??= now();
+        $statuses = EndpointBaseline::where('site_id', $siteId)->exists() && ! $acceptNew
+            ? ['unreviewed']
+            : ['unreviewed', 'new'];
+        $reviewed = array_flip(array_map('strtoupper', $reviewed));
+
+        $accept = array_filter(
+            $this->survey($siteId, $now)['rows'],
+            fn ($r) => in_array($r['status'], $statuses, true)
+                && ! $r['private_address']
+                && isset($reviewed[$r['mac']]),
+        );
+
+        DB::transaction(function () use ($accept, $siteId, $userId, $now) {
+            foreach ($accept as $r) {
+                EndpointVerdict::firstOrCreate(
+                    ['mac' => $r['mac'], 'scope_site_id' => $siteId],
+                    ['verdict' => EndpointVerdict::KNOWN, 'user_id' => $userId],
+                );
+            }
+            EndpointBaseline::updateOrCreate(['site_id' => $siteId], [
+                'user_id' => $userId, 'endpoints' => count($accept), 'baselined_at' => $now,
+            ]);
+        });
+
+        return count($accept);
+    }
+
+    /** A locally administered address: made up by the device, not assigned by a maker. */
+    public static function isPrivateAddress(string $mac): bool
+    {
+        return (hexdec(substr($mac, 0, 2)) & 0x02) === 0x02;
+    }
+}
