@@ -1,0 +1,224 @@
+// Desktop shell: every rule that gives the app its look, built on the tokens.
+// The look of the NOC map and Topology, applied to every page: a deep ground,
+// rounded panels with a hairline edge, sentence-case labels, larger rows, and one
+// lime accent for the active control. Severity colours are untouched: red, amber
+// and green still mean what they meant. This file overrides the Foundation rules
+// in styles.scss; dropping its import returns the app to the Terminal look.
+body,
+.v-application { font-size: var(--nx-text); }
+.v-application {
+  background:
+    radial-gradient(circle at 1px 1px, var(--noc-dot) 1px, transparent 0) 0 0 / 26px 26px,
+    var(--noc-canvas) !important;
+  color: var(--noc-ink);
+}
+.layout-page-content { padding: 20px 24px 28px !important; }
+
+// Top bar: glass over the ground.
+.layout-navbar {
+  background: var(--noc-glass) !important;
+  backdrop-filter: blur(18px) saturate(140%) !important;
+  border-block-end: 1px solid var(--noc-line);
+}
+.layout-horizontal-nav .nav-link a,
+.layout-horizontal-nav .nav-group > .nav-group-label { font-size: 13px; color: var(--noc-ink-2) !important; }
+.layout-horizontal-nav .nav-link a.router-link-active,
+.layout-horizontal-nav .nav-link a:hover,
+.layout-horizontal-nav .nav-group.active > .popper-triggerer > .nav-group-label { color: var(--noc-ink) !important; }
+.layout-footer { border-block-start-color: var(--noc-line); background: transparent !important; }
+
+// Page title.
+.page-head { margin-block-end: 14px; }
+.text-h4 { font-size: var(--nx-title) !important; letter-spacing: -0.02em; }
+.text-h5 { font-size: 17px !important; }
+.cap { font-size: 11px; letter-spacing: .04em; text-transform: none; font-weight: 500; }
+
+// Panels.
+.v-card {
+  border: 1px solid var(--noc-line);
+  border-radius: var(--nx-radius-panel) !important;
+  background: var(--noc-card);
+}
+.v-card .v-card-title { font-size: 14px; letter-spacing: 0; text-transform: none; color: var(--noc-ink); }
+.v-card .v-card-item { padding-block: 14px; border-block-end-color: var(--noc-line); }
+.v-dialog > .v-overlay__content > .v-card { box-shadow: var(--noc-shadow) !important; }
+.list-surface { border-start-start-radius: var(--nx-radius-panel) !important; border-block-start: 1px solid var(--noc-line); }
+.nodus-drawer > .v-card { border-radius: var(--nx-radius-lg) 0 0 var(--nx-radius-lg) !important; }
+
+// A short form's drawer (a plain card with a title) gets the same ruled header as the
+// full editors, so every drawer opens the same way.
+.v-overlay__content.nodus-drawer > .v-card > .v-card-item,
+.v-overlay__content.nodus-drawer > .v-card > .v-card-title {
+  padding: 18px 22px !important;
+  border-block-end: 1px solid var(--noc-line);
+}
+// Cancel and Save sit together at the end of a short form.
+.nx-form-actions { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-block-start: 8px; }
+.nodus-drawer > .v-card > .v-card-item + .v-card-text,
+.nodus-drawer > .v-card > .v-card-title + .v-card-text { padding-block-start: 20px; }
+
+// Controls.
+.v-btn { border-radius: var(--nx-radius-control) !important; letter-spacing: 0; text-transform: none; font-size: 13px; font-weight: 500; }
+.v-btn.v-btn--size-default { block-size: var(--nx-control); padding-inline: 14px; }
+.v-btn.v-btn--size-small { block-size: 30px; padding-inline: 12px; font-size: 12px; }
+.v-btn--variant-flat, .v-btn--variant-elevated, .v-btn--variant-tonal { border-color: var(--noc-border); }
+// The one filled button on a page is its main action.
+.v-btn--variant-flat.bg-primary, .v-btn--variant-elevated.bg-primary {
+  background: var(--nx-accent) !important;
+  color: var(--nx-on-accent) !important;
+  border-color: transparent;
+}
+.v-btn--variant-flat.bg-primary:hover, .v-btn--variant-elevated.bg-primary:hover { background: var(--nx-accent) !important; filter: brightness(1.08); }
+.v-btn--icon { border-radius: 50% !important; }
+.v-chip { border-radius: var(--nx-radius-pill) !important; }
+.v-field { border-radius: var(--nx-radius-field) !important; }
+.v-alert { border-radius: var(--nx-radius-note) !important; }
+.v-list, .v-menu > .v-overlay__content > .v-card, .v-menu > .v-overlay__content > .v-list {
+  border-radius: var(--nx-radius-note) !important;
+  border: 1px solid var(--noc-line);
+  background: var(--noc-card);
+  box-shadow: var(--noc-shadow) !important;
+}
+.v-list-item { border-radius: var(--nx-radius-item); }
+.seg-toggle { border-radius: var(--nx-radius-control); }
+
+// Tables: readable rows, quiet sentence-case headers.
+.v-table > .v-table__wrapper > table > thead > tr > th {
+  font-size: 12px !important; letter-spacing: 0; text-transform: none;
+  color: var(--noc-ink-3) !important; font-weight: 500 !important;
+  border-block-end: 1px solid var(--noc-line) !important;
+  block-size: var(--nx-head-row) !important;
+}
+.v-table > .v-table__wrapper > table > tbody > tr > td {
+  border-block-end: 1px solid var(--noc-line) !important;
+  block-size: var(--nx-row) !important;
+  font-size: var(--nx-text);
+}
+.v-table > .v-table__wrapper > table > tbody > tr:last-child > td { border-block-end: 0 !important; }
+.v-table > .v-table__wrapper > table > tbody > tr:hover > td { background: var(--nx-row-hover) !important; }
+
+
+// Filter and range toggles: rounded pills; the active one is filled with the accent.
+.switch-toggle, .list-pills, .range-pills { gap: 6px; }
+.switch-toggle button,
+.list-pills .list-pill,
+.range-pills .v-btn {
+  border-color: var(--noc-line);
+  color: var(--noc-ink-2);
+  font-family: var(--nx-font);
+  font-size: 12.5px;
+  letter-spacing: 0;
+  text-transform: none;
+  border-radius: var(--nx-radius-pill) !important;
+  padding: 0 12px;
+  block-size: 32px;
+}
+.switch-toggle button:hover,
+.list-pills .list-pill:hover,
+.range-pills .v-btn:hover { color: var(--noc-ink); border-color: var(--noc-border); }
+.switch-toggle button.on,
+.list-pills .list-pill--on,
+.range-pills .v-btn--active {
+  background: var(--nx-accent);
+  border-color: transparent;
+  color: var(--nx-on-accent);
+}
+
+// Row actions are quiet until pointed at; a table full of accent icons shouts.
+.v-table tbody .v-btn--icon.text-primary,
+.v-table tbody .v-btn--icon.text-secondary,
+.v-table tbody .v-btn--icon:not([class*="text-"]) { color: var(--noc-ink-2) !important; }
+.v-table tbody .v-btn--icon:hover { color: var(--noc-ink) !important; background: var(--noc-glass-2) !important; }
+.layout-footer, .layout-footer * { font-size: 11px !important; }
+
+// ── Top bar: a floating glass bar; the open page is a filled pill ──────────
+.layout-navbar-and-nav-container { padding: 12px 16px 0; background: transparent !important; border: 0 !important; box-shadow: none !important; }
+.layout-navbar.terminal-bar {
+  block-size: 56px !important; min-block-size: 56px !important;
+  border: 1px solid var(--noc-line);
+  border-radius: var(--nx-radius-lg);
+  box-shadow: var(--noc-shadow) !important;
+}
+.terminal-bar__row { block-size: 54px !important; gap: 14px; padding-inline: 18px 10px !important; max-inline-size: none !important; }
+.terminal-bar__nav .horizontal-nav-content-container { block-size: 54px !important; display: flex; align-items: center; }
+.layout-horizontal-nav .nav-link a,
+.layout-horizontal-nav .nav-group > .nav-group-label {
+  block-size: 34px !important; line-height: 34px;
+  padding-inline: 13px !important;
+  border-block-end: 0 !important;
+  border-radius: var(--nx-radius-pill) !important;
+  font-weight: 500;
+  transition: background .12s, color .12s;
+}
+.layout-horizontal-nav .nav-link a:hover,
+.layout-horizontal-nav .nav-group > .nav-group-label:hover { background: var(--noc-glass-2) !important; }
+.layout-horizontal-nav .nav-link a.router-link-active,
+.layout-horizontal-nav .nav-group.active > .popper-triggerer > .nav-group-label {
+  background: var(--nx-accent) !important;
+  color: var(--nx-on-accent) !important;
+  border-block-end: 0 !important;
+  border-radius: var(--nx-radius-pill) !important;
+}
+.layout-horizontal-nav .nav-group.active > .popper-triggerer > .nav-group-label * { color: inherit !important; }
+// Links inside an opened menu are list rows, not pills.
+.layout-horizontal-nav .popper-content .nav-link a { border-radius: var(--nx-radius-item) !important; block-size: 36px !important; line-height: 36px; }
+.layout-horizontal-nav .popper-content .nav-link a.router-link-active { background: var(--noc-glass-2) !important; color: var(--noc-ink) !important; }
+.layout-navbar .v-btn--icon { inline-size: 36px; block-size: 36px; border: 1px solid var(--noc-line) !important; background: var(--noc-glass-2); }
+.layout-navbar .v-btn--icon:hover { border-color: var(--noc-border) !important; }
+.layout-horizontal-nav .nav-link a,
+.layout-horizontal-nav .nav-group > .popper-triggerer > .nav-group-label { display: inline-flex !important; align-items: center; margin-block: 0 !important; }
+.layout-horizontal-nav .nav-items { align-items: center; }
+.layout-horizontal-nav .nav-group > .popper-triggerer > .nav-group-label { box-sizing: border-box; block-size: 34px !important; min-block-size: 0 !important; padding-block: 0 !important; }
+
+// ── Dialogs: rounded glass card over a blurred page ───────────────────────
+.v-dialog > .v-overlay__content > .v-card,
+.v-dialog > .v-overlay__content > form > .v-card {
+  border: 1px solid var(--noc-line);
+  border-radius: var(--nx-radius-lg) !important;
+  box-shadow: var(--noc-shadow) !important;
+}
+.v-dialog:not(.nodus-drawer) > .v-overlay__scrim { background: #05070b; opacity: .62; backdrop-filter: blur(3px); }
+.v-dialog .v-card-title, .v-dialog .v-card-item__content > .v-card-title { font-size: 17px; font-weight: 600; letter-spacing: 0; }
+.v-dialog .v-card-actions { padding: 12px 20px 16px; gap: 8px; }
+
+// ── Notes: an info alert is guidance, not a state, so it stays quiet ──────
+.v-alert.text-info.v-alert--variant-tonal {
+  border: 1px solid var(--noc-line);
+  background: var(--noc-glass-2) !important;
+  color: var(--noc-ink-2) !important;
+  font-size: 12.5px;
+}
+.v-alert.text-info.v-alert--variant-tonal .v-alert__underlay { opacity: 0 !important; }
+.v-alert.text-info.v-alert--variant-tonal .v-alert__prepend { color: rgb(var(--v-theme-info)); }
+
+/* Close button of every drawer and dialog: an ESC keycap, since Esc closes them all. */
+.v-overlay__content .v-btn:has(.ri-close-line) {
+  inline-size: auto !important;
+  block-size: 24px !important;
+  min-inline-size: 0;
+  padding: 0 8px !important;
+  border: 1px solid var(--noc-line) !important;
+  border-radius: var(--nx-radius-control) !important;
+  color: var(--noc-mute) !important;
+  flex: none;
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+
+  .v-btn__content { display: none; }
+
+  &::after {
+    content: "ESC";
+    position: static;
+    inline-size: auto;
+    block-size: auto;
+    border: 0;
+    opacity: 1;
+    font-family: var(--nx-mono);
+    font-size: var(--nx-text-xs);
+    letter-spacing: 0.08em;
+    line-height: 1;
+  }
+
+  &:hover { color: var(--noc-ink) !important; }
+}
