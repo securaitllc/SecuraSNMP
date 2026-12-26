@@ -1,0 +1,327 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\ArpEntry;
+use App\Models\Device;
+use App\Models\DeviceInterface;
+use App\Models\AuditLog;
+use App\Models\EndpointVerdict;
+use App\Models\LldpNeighbor;
+use App\Models\MacAddress;
+use App\Models\Site;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+/**
+ * Nobody keeps a list of Massey's endpoints, so the list is built by baselining a
+ * site and judging what arrives afterwards. These pin what is and is not judged.
+ */
+class EndpointWatchTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private Site $site;
+
+    private Device $switch;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->site = Site::factory()->create(['name' => '#024 Orlando']);
+        $this->switch = Device::factory()->create(['site_id' => $this->site->id, 'name' => 'SC024SWA001']);
+    }
+
+    private function port(string $name, ?Device $on = null): DeviceInterface
+    {
+        return DeviceInterface::factory()->create(['device_id' => ($on ?? $this->switch)->id, 'if_name' => $name]);
+    }
+
+    private function seen(string $mac, DeviceInterface $port, string $vlan = 'ENDPOINTS', ?string $last = null, ?Device $on = null): void
+    {
+        MacAddress::create([
+            'device_id' => ($on ?? $this->switch)->id, 'device_interface_id' => $port->id,
+            'mac' => $mac, 'vlan' => $vlan, 'oui_vendor' => 'Dell Inc.',
+            'first_seen_at' => now()->subDay(), 'last_seen_at' => $last ? now()->parse($last) : now(),
+        ]);
+    }
+
+    private function admin(): User
+    {
+        return User::factory()->create(['role' => 'admin']);
+    }
+
+    private function baseline(array $extra = []): \Illuminate\Testing\TestResponse
+    {
+        // By default the operator has reviewed everything the page lists as open.
+        $listed = $this->actingAs($this->admin())->getJson('/api/endpoint-watch?site_id='.$this->site->id)->json('data.*.mac');
+
+        return $this->actingAs($this->admin())->postJson('/api/endpoint-watch/baseline', $extra + [
+            'site_id' => $this->site->id, 'macs' => $listed,
+        ]);
+    }
+
+    private function statuses(string $query = 'show=all'): array
+    {
+        return collect($this->actingAs($this->admin())->getJson("/api/endpoint-watch?{$query}")->json('data'))
+            ->pluck('status', 'mac')->all();
+    }
+
+    public function test_before_a_baseline_an_endpoint_is_unreviewed_not_new_and_not_fine(): void
+    {
+        $this->seen('00:11:22:00:00:01', $this->port('ge-0/0/1'));
+
+        $res = $this->actingAs($this->admin())->getJson('/api/endpoint-watch')->assertOk();
+
+        $this->assertSame('unreviewed', $res->json('data.0.status'));
+        $this->assertSame(0, $res->json('sites_baselined'));
+        $this->assertNull($res->json('sites.0.baselined_at'));
+    }
+
+    public function test_baselining_accepts_what_is_there_and_flags_what_arrives_after(): void
+    {
+        $this->seen('00:11:22:00:00:01', $this->port('ge-0/0/1'));
+
+        $this->baseline()->assertOk()->assertJson(['accepted' => 1]);
+
+        $this->seen('00:11:22:00:00:02', $this->port('ge-0/0/2'));
+
+        $this->assertSame(
+            ['00:11:22:00:00:02' => 'new', '00:11:22:00:00:01' => 'known'],
+            $this->statuses(),
+        );
+        // The default view is only what needs a person.
+        $this->assertSame(['00:11:22:00:00:02' => 'new'], $this->statuses(''));
+    }
+
+    public function test_baselining_never_clears_an_unauthorized_verdict(): void
+    {
+        $this->seen('00:11:22:00:00:09', $this->port('ge-0/0/9'));
+        EndpointVerdict::create(['mac' => '00:11:22:00:00:09', 'scope_site_id' => 0, 'verdict' => 'unauthorized']);
+
+        $this->baseline()->assertJson(['accepted' => 0]);
+
+        $this->assertSame(['00:11:22:00:00:09' => 'unauthorized'], $this->statuses());
+    }
+
+    public function test_guest_vlans_are_not_judged(): void
+    {
+        $this->seen('00:11:22:00:00:03', $this->port('ge-0/0/3'), '999');
+
+        $this->assertSame(['00:11:22:00:00:03' => 'guest'], $this->statuses());
+        $this->assertSame([], $this->statuses(''));
+    }
+
+    /** An access point on ge-0/0/24 with six phones behind it. */
+    private function accessPointWithPhones(string $apMac = '5C:5B:35:00:00:24'): void
+    {
+        $port = $this->port('ge-0/0/24');
+        LldpNeighbor::create(['device_id' => $this->switch->id, 'local_port' => 'ge-0/0/24.0', 'remote_sysname' => 'AP-LOBBY', 'remote_mac' => $apMac, 'neighbor_type' => 'ap', 'last_seen_at' => now()]);
+        $this->seen($apMac, $port, 'MGMT');
+        foreach (range(1, 6) as $i) {
+            // 06:… has the locally-administered bit set: a made-up address.
+            $this->seen(sprintf('06:AA:BB:00:01:%02X', $i), $port, 'MASSEY-WIFI');
+        }
+    }
+
+    public function test_a_private_address_is_set_aside_only_behind_an_access_point_that_was_accepted(): void
+    {
+        $this->seen('02:AA:BB:00:00:01', $this->port('ge-0/0/4'));
+        $this->accessPointWithPhones();
+
+        // LLDP says "access point", but nobody has accepted it: its word earns nothing.
+        $before = $this->statuses();
+        $this->assertSame('unreviewed', $before['06:AA:BB:00:01:01']);
+        $this->assertSame('unreviewed', $before['5C:5B:35:00:00:24']);
+
+        $this->baseline();
+        $after = $this->statuses();
+
+        $this->assertSame('known', $after['5C:5B:35:00:00:24'], 'the access point itself is accepted');
+        $this->assertSame('private', $after['06:AA:BB:00:01:01'], 'a phone behind an accepted access point cannot be recognised again');
+        $this->assertSame('new', $after['02:AA:BB:00:00:01'], 'plugged into the building, so it is still judged');
+    }
+
+    public function test_a_device_announcing_itself_as_an_access_point_cannot_hide_itself(): void
+    {
+        // The rogue's own address is made up too, and it is the LLDP neighbour.
+        $this->accessPointWithPhones('06:99:99:00:00:01');
+        $this->baseline();
+
+        $rows = collect($this->actingAs($this->admin())->getJson('/api/endpoint-watch')->json('data'))->keyBy('mac');
+
+        $this->assertSame('new', $rows['06:99:99:00:00:01']['status']);
+        $this->assertSame('unconfirmed', $rows['06:99:99:00:00:01']['attachment']);
+        $this->assertSame('new', $rows['06:AA:BB:00:01:01']['status'], 'and neither can what is behind it');
+    }
+
+    public function test_announcing_the_address_of_an_access_point_on_another_port_earns_nothing(): void
+    {
+        $this->accessPointWithPhones();
+        $this->baseline();
+
+        // A rogue on ge-0/0/30 says over LLDP that it is the accepted access point.
+        $rogue = $this->port('ge-0/0/30');
+        LldpNeighbor::create(['device_id' => $this->switch->id, 'local_port' => 'ge-0/0/30', 'remote_sysname' => 'AP-LOBBY', 'remote_mac' => '5C:5B:35:00:00:24', 'neighbor_type' => 'ap', 'last_seen_at' => now()]);
+        $this->seen('06:EE:EE:00:00:01', $rogue, 'MASSEY-WIFI');
+
+        $rows = collect($this->actingAs($this->admin())->getJson('/api/endpoint-watch')->json('data'))->keyBy('mac');
+
+        $this->assertSame('new', $rows['06:EE:EE:00:00:01']['status']);
+        $this->assertSame('unconfirmed', $rows['06:EE:EE:00:00:01']['attachment']);
+    }
+
+    public function test_a_baseline_never_accepts_a_made_up_address(): void
+    {
+        $this->seen('02:AA:BB:00:00:01', $this->port('ge-0/0/4'));
+        $this->seen('00:11:22:00:00:01', $this->port('ge-0/0/1'));
+
+        $this->baseline()->assertJson(['accepted' => 1]);
+
+        $this->assertSame('new', $this->statuses()['02:AA:BB:00:00:01']);
+    }
+
+    public function test_a_hub_full_of_made_up_addresses_cannot_hide_itself(): void
+    {
+        // Many addresses on a port with no access point or switch behind it: the count
+        // is something the person who plugged it in controls, so it earns no exemption.
+        $port = $this->port('ge-0/0/11');
+        foreach (range(1, 6) as $i) {
+            $this->seen(sprintf('06:CC:DD:00:01:%02X', $i), $port);
+        }
+
+        $rows = collect($this->actingAs($this->admin())->getJson('/api/endpoint-watch')->json('data'));
+
+        $this->assertCount(6, $rows);
+        $this->assertSame(['unreviewed'], $rows->pluck('status')->unique()->values()->all());
+        $this->assertSame(['crowded'], $rows->pluck('attachment')->unique()->values()->all());
+    }
+
+    public function test_one_sighting_on_a_corporate_vlan_ends_the_guest_exemption(): void
+    {
+        $this->seen('00:11:22:00:00:0A', $this->port('ge-0/0/12'), '999');
+        $core = Device::factory()->create(['site_id' => $this->site->id, 'name' => 'SC024-CORE']);
+        $this->seen('00:11:22:00:00:0A', $this->port('xe-0/1/0', $core), 'ENDPOINTS', null, $core);
+
+        $this->assertSame(['00:11:22:00:00:0A' => 'unreviewed'], $this->statuses());
+    }
+
+    public function test_an_address_the_switch_no_longer_holds_is_not_listed_and_does_not_crowd_a_port(): void
+    {
+        $port = $this->port('ge-0/0/13');
+        $this->seen('00:11:22:00:00:0B', $port);
+        foreach (range(1, 6) as $i) {
+            $this->seen(sprintf('00:11:22:00:03:%02X', $i), $port);
+        }
+        MacAddress::where('mac', 'like', '00:11:22:00:03:%')->update(['absent_since' => now()->subHour()]);
+
+        $rows = collect($this->actingAs($this->admin())->getJson('/api/endpoint-watch?show=all')->json('data'));
+
+        $this->assertSame(['00:11:22:00:00:0B'], $rows->pluck('mac')->all());
+        $this->assertSame('wired', $rows[0]['attachment']);
+    }
+
+    public function test_a_baseline_accepts_only_what_was_on_the_reviewed_list(): void
+    {
+        $this->seen('00:11:22:00:00:01', $this->port('ge-0/0/1'));
+        // On the network, but not on the list the operator reviewed: plugged in after
+        // it loaded, or an old address that came back.
+        $this->seen('00:11:22:00:00:02', $this->port('ge-0/0/2'));
+
+        $this->baseline(['macs' => ['00:11:22:00:00:01', '00:11:22:00:00:77']])->assertJson(['accepted' => 1]);
+
+        $statuses = $this->statuses();
+        $this->assertSame('known', $statuses['00:11:22:00:00:01']);
+        $this->assertSame('new', $statuses['00:11:22:00:00:02']);
+        $this->assertArrayNotHasKey('00:11:22:00:00:77', $statuses, 'naming an address that is not there accepts nothing');
+    }
+
+    public function test_a_second_baseline_does_not_accept_new_arrivals_unless_told_to(): void
+    {
+        $this->seen('00:11:22:00:00:01', $this->port('ge-0/0/1'));
+        $this->baseline();
+        $this->seen('00:11:22:00:00:02', $this->port('ge-0/0/2'));
+
+        $this->baseline()->assertJson(['accepted' => 0]);
+        $this->assertSame('new', $this->statuses()['00:11:22:00:00:02']);
+
+        $this->baseline(['accept_new' => true])->assertJson(['accepted' => 1]);
+        $this->assertSame('known', $this->statuses()['00:11:22:00:00:02']);
+    }
+
+    public function test_a_baseline_acceptance_holds_only_at_its_own_site(): void
+    {
+        $this->seen('00:11:22:00:00:01', $this->port('ge-0/0/1'));
+        $this->baseline();
+
+        $other = Site::factory()->create(['name' => '#105 Plano']);
+        $switch = Device::factory()->create(['site_id' => $other->id, 'name' => 'SC105SWA001']);
+        $this->seen('00:11:22:00:00:01', $this->port('ge-0/0/1', $switch), 'ENDPOINTS', null, $switch);
+
+        $bySite = collect($this->actingAs($this->admin())->getJson('/api/endpoint-watch?show=all')->json('data'))
+            ->pluck('status', 'site_id')->all();
+
+        $this->assertSame('known', $bySite[$this->site->id]);
+        $this->assertSame('unreviewed', $bySite[$other->id], 'accepted in Orlando says nothing about Plano');
+    }
+
+    public function test_reading_the_list_is_audited(): void
+    {
+        $this->actingAs($this->admin())->getJson('/api/endpoint-watch')->assertOk();
+
+        $this->assertTrue(AuditLog::where('action', 'api.read')->where('path', 'api/endpoint-watch')->exists());
+    }
+
+    public function test_an_endpoint_is_placed_on_its_access_port_not_the_uplink_it_was_seen_through(): void
+    {
+        $core = Device::factory()->create(['site_id' => $this->site->id, 'name' => 'SC024-CORE']);
+        $uplink = $this->port('xe-0/1/0', $core);
+        foreach (range(1, 8) as $i) {
+            $this->seen(sprintf('00:11:22:00:02:%02X', $i), $uplink, 'ENDPOINTS', null, $core);
+        }
+        $this->seen('00:11:22:00:02:01', $this->port('ge-0/0/7'));
+
+        $row = collect($this->actingAs($this->admin())->getJson('/api/endpoint-watch?show=all')->json('data'))
+            ->firstWhere('mac', '00:11:22:00:02:01');
+
+        $this->assertSame('SC024SWA001', $row['device_name']);
+        $this->assertSame('ge-0/0/7', $row['interface_name']);
+        $this->assertSame('wired', $row['attachment']);
+    }
+
+    public function test_an_address_unseen_for_a_week_is_gone(): void
+    {
+        $this->seen('00:11:22:00:00:05', $this->port('ge-0/0/5'), 'ENDPOINTS', '-8 days');
+
+        $this->assertSame([], $this->statuses());
+    }
+
+    public function test_a_verdict_can_be_given_and_taken_back(): void
+    {
+        $this->seen('00:11:22:00:00:06', $this->port('ge-0/0/6'));
+        ArpEntry::create(['device_id' => $this->switch->id, 'site_id' => $this->site->id, 'ip' => '10.200.24.50', 'mac' => '00:11:22:00:00:06', 'first_seen_at' => now(), 'last_seen_at' => now()]);
+        $admin = $this->admin();
+
+        $this->actingAs($admin)->postJson('/api/endpoint-watch/verdict', [
+            'macs' => ['00:11:22:00:00:06'], 'verdict' => 'unauthorized', 'note' => 'Personal router under a desk',
+        ])->assertOk();
+
+        $row = $this->actingAs($admin)->getJson('/api/endpoint-watch')->json('data.0');
+        $this->assertSame('unauthorized', $row['status']);
+        $this->assertSame('10.200.24.50', $row['ip']);
+        $this->assertSame('Personal router under a desk', $row['note']);
+
+        $this->actingAs($admin)->postJson('/api/endpoint-watch/verdict', ['macs' => ['00:11:22:00:00:06'], 'verdict' => 'clear'])->assertOk();
+        $this->assertSame(['00:11:22:00:00:06' => 'unreviewed'], $this->statuses());
+    }
+
+    public function test_only_an_admin_can_baseline_or_judge(): void
+    {
+        $viewer = User::factory()->create(['role' => 'viewer']);
+
+        $this->actingAs($viewer)->postJson('/api/endpoint-watch/baseline', ['site_id' => $this->site->id, 'macs' => []])->assertForbidden();
+        $this->actingAs($viewer)->postJson('/api/endpoint-watch/verdict', ['macs' => ['00:11:22:00:00:06'], 'verdict' => 'known'])->assertForbidden();
+        $this->actingAs($viewer)->getJson('/api/endpoint-watch')->assertOk();
+    }
+}
