@@ -1,0 +1,59 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\Device;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+
+class DeviceHealthController extends Controller
+{
+    /** CPU/memory/temperature trend for a device over a time range. */
+    public function history(Request $request, Device $device): JsonResponse
+    {
+        $hours = match ($request->query('range')) {
+            '1h' => 1,
+            '24h' => 24,
+            '7d' => 168,
+            default => 6,
+        };
+
+        $rows = $device->healthHistory()
+            ->where('recorded_at', '>=', now()->subHours($hours))
+            ->orderBy('recorded_at')
+            ->get(['recorded_at', 'cpu_pct', 'mem_pct', 'temperature_c']);
+
+        return response()->json($rows);
+    }
+
+    /**
+     * Power over Ethernet as the switch last reported it: each power group's budget
+     * and draw, and every port that is powered, faulted or switched off. Ports that
+     * are only looking for a device are counted, not listed.
+     */
+    public function poe(Device $device): JsonResponse
+    {
+        $groups = \App\Models\DevicePoeGroup::where('device_id', $device->id)->orderBy('group_index')->get();
+        $ports = \App\Models\DevicePoePort::where('device_id', $device->id)->orderBy('group_index')->orderBy('port_index')->get();
+
+        return response()->json([
+            'polled_at' => $groups->max('polled_at'),
+            'groups' => $groups->map(fn ($g) => [
+                'group' => $g->group_index,
+                'power_w' => $g->power_w,
+                'consumption_w' => $g->consumption_w,
+                'status' => [1 => 'on', 2 => 'off', 3 => 'faulty'][$g->oper_status] ?? null,
+                'delivering_ports' => $g->delivering_ports,
+                'last_delivering_ports' => $g->last_delivering_ports,
+                'last_delivering_at' => $g->last_delivering_at,
+            ])->values(),
+            'counts' => $ports->countBy(fn ($p) => \App\Services\PoeWatch::DETECTION[$p->detection] ?? 'unknown'),
+            'ports' => $ports->filter(fn ($p) => in_array($p->detection, [3, 4, 6], true))->map(fn ($p) => [
+                'name' => $p->interface_name ?? "group {$p->group_index} port {$p->port_index}",
+                'state' => \App\Services\PoeWatch::DETECTION[$p->detection],
+                'class' => $p->power_class,
+            ])->values(),
+        ]);
+    }
+}
