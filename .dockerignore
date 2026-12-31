@@ -1,0 +1,40 @@
+/vendor
+/node_modules
+/public/build
+/public/build-next
+/public/hot
+.env*
+!.env.example
+# Local credential and scratch files (the same names .gitignore keeps out of git).
+# Both Dockerfile stages copy the whole context, so anything not listed here ends
+# up in an image built from a working tree.
+**/*.local
+.git
+/storage/*.key
+/storage/logs
+/materialize-admin-v13.11.1
+/bootstrap/cache/*.php
+/public/subfinder/
+
+# Never ship working notes, screenshots or local databases in the image
+/*.png
+/*.zip
+/PLAN.md
+/docs
+/database/*.sqlite
+/tests
+/composer.phar
+/.phpunit.result.cache
+# Tool and session state from a developer machine
+/.remember
+/.playwright-mcp
+/.superpowers
+/graphify-out
+# Runtime state: sessions, caches, compiled views and app data are made at boot
+# (docker/entrypoint.sh) and must never come from the build machine.
+/storage/app/*
+!/storage/app/.gitignore
+/storage/framework/sessions/*
+/storage/framework/cache/*
+/storage/framework/views/*
+/storage/framework/testing
