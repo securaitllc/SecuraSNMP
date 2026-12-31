@@ -1,0 +1,31 @@
+Lumen
+
+A Potential Trouble has been detected on your service indicating a possible issue.
+
+If there are no issues with your service then no action is needed as this Potential Trouble
+will automatically close after 72 hours.
+
+The following steps clear the majority of these troubles:
+     1. Check that your local equipment and the building have power.
+     2. Check your local equipment cabling connections.
+     3. Try resetting your local equipment.
+
+You can Dismiss or Convert this Potential Trouble to become a Customer Trouble via the portal by clicking on this link:
+
+https://connect.lumen.com/enterprise/service-mgmt/ticketing/ticketDetails?ticketID=35969706
+
+When converting the ticket, please provide a local contact and access hours in case a dispatch is required to your location.
+
+If you need additional support then please contact Lumen via telephone.
+Direct email replies to this email are not monitored.
+
+Customer Name: Example Customer, Inc.
+Service Identifier: 445452008
+Detected On: 445452008
+Product: Dedicated Internet Access
+Bandwidth: FE
+Issue: Line or Circuit Down - Managed
+Time Detected: 2026-12-24 21:52 GMT
+A Location Name:
+A Location Address: 1 EXAMPLE DR FL 1, RM TELCO, LEESBURG, FL USA
+Time Detected A Loc: 2026-12-24 15:52 CST
